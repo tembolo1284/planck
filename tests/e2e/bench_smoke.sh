@@ -85,7 +85,9 @@ if grep -q '^ring\|^shard' "$work/filter.log"; then fail "--filter let other ben
 
 # ---- against a venue ----
 
-base=$((28000 + ($$ % 3000) * 4))
+# Below 32768: the kernel gives the ports above that to anyone who asks for
+# "any free port", and a test that picks one of them fails now and then.
+base=$((28000 + ($$ % 1000) * 4))
 "$apps/planckd" --listen "127.0.0.1:$base" --feed "127.0.0.1:$((base + 1))" \
     --retransmit "127.0.0.1:$((base + 3))" --shards 2 --symbols 4 --stats 1 \
     > "$work/venue.log" 2>&1 &

@@ -11,6 +11,7 @@
 #include "planck/core/types.hpp"
 #include "planck/wire/market_data.hpp"
 #include "planck/wire/order_entry.hpp"
+#include "planck/wire/recovery.hpp"
 #include "planck/wire/types.hpp"
 
 namespace planck::wire {
@@ -73,6 +74,11 @@ template <Message T>
 [[nodiscard]] bool well_formed(const LoginRequest& message) noexcept;
 [[nodiscard]] bool well_formed(const NewOrder& message) noexcept;
 [[nodiscard]] bool well_formed(const CancelOrder& message) noexcept;
+// The two a recovery service is sent. The version is not checked here: a
+// service answers a wrong one with a reason, where a bad field ends the
+// connection.
+[[nodiscard]] bool well_formed(const SnapshotRequest& message) noexcept;
+[[nodiscard]] bool well_formed(const ReplayRequest& message) noexcept;
 
 // Typed views of a NewOrder. Call only after well_formed() returned true.
 [[nodiscard]] inline core::Side side_of(const NewOrder& message) noexcept {

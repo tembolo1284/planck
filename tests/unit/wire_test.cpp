@@ -86,7 +86,7 @@ TEST(MessageTable, CoversExactlyTheProtocol) {
             EXPECT_GE(size, sizeof(MsgHeader));
         }
     }
-    EXPECT_EQ(known, 15U);
+    EXPECT_EQ(known, 21U);
     EXPECT_EQ(largest, kMaxMessageSize);
     EXPECT_EQ(message_size(MsgType::None), 0U);
 }
@@ -295,6 +295,64 @@ TEST(WireReports, OnlyWhatASessionIsToldOfItsOrdersIsNumbered) {
     EXPECT_FALSE(is_report(MsgType::LoginAccepted));
     EXPECT_FALSE(is_report(MsgType::Heartbeat));
     EXPECT_FALSE(is_report(MsgType::MdExecuted));
+}
+
+TEST(WireRecovery, SixMessagesAndNoneIsAReportOrMarketData) {
+    int recovery = 0;
+    for (int type = 0; type < 256; ++type) {
+        const auto msg_type = static_cast<MsgType>(type);
+        if (is_recovery(msg_type)) {
+            ++recovery;
+            EXPECT_FALSE(is_report(msg_type));
+            EXPECT_NE(message_size(msg_type), 0U) << type;
+            EXPECT_NE(to_string(msg_type), "Unknown") << type;
+        }
+    }
+    EXPECT_EQ(recovery, 6);
+    EXPECT_FALSE(is_recovery(MsgType::MdDeleted));
+    EXPECT_FALSE(is_recovery(static_cast<MsgType>(0x56)));
+    EXPECT_FALSE(is_recovery(static_cast<MsgType>(0x4F)));
+}
+
+TEST(WireRecovery, ASnapshotCutsIntoItsMessages) {
+    // Begin, two orders, end, as a subscriber reads them off a connection.
+    std::vector<std::byte> stream;
+    const auto append = [&stream](const auto& message) {
+        const auto* const first = reinterpret_cast<const std::byte*>(&message);
+        stream.insert(stream.end(), first, first + sizeof(message));
+    };
+    append(SnapshotBegin{});
+    append(MdAddOrder{});
+    append(MdAddOrder{});
+    append(SnapshotEnd{});
+    append(ReplayBegin{});
+    append(RecoveryRejected{});
+    append(SnapshotRequest{});
+    append(ReplayRequest{});
+
+    std::vector<MsgType> types;
+    std::span<const std::byte> rest{stream};
+    while (!rest.empty()) {
+        const Frame frame = next_frame(rest);
+        ASSERT_EQ(frame.status, core::Status::Ok) << "after " << types.size() << " messages";
+        types.push_back(frame.type);
+        rest = rest.subspan(frame.bytes.size());
+    }
+    EXPECT_EQ(types, (std::vector<MsgType>{MsgType::SnapshotBegin, MsgType::MdAddOrder,
+                                           MsgType::MdAddOrder, MsgType::SnapshotEnd,
+                                           MsgType::ReplayBegin, MsgType::RecoveryRejected,
+                                           MsgType::SnapshotRequest, MsgType::ReplayRequest}));
+}
+
+TEST(WireRecovery, ARequestWithAReservedByteSetIsNotWellFormed) {
+    ReplayRequest request{};
+    request.first_sequence = 9;
+    request.count = 1;
+    EXPECT_TRUE(well_formed(request));
+    request.reserved = 1;
+    EXPECT_FALSE(well_formed(request));
+    EXPECT_TRUE(well_formed(SnapshotRequest{}));
+    EXPECT_EQ(SnapshotRequest{}.protocol_version, 4);
 }
 
 }  // namespace

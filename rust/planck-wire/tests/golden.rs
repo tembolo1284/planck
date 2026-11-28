@@ -1,6 +1,6 @@
 //! The wire format, checked against bytes the C++ code produced.
 //!
-//! The files under `tests/fixtures/wire/v3/` at the top of the repository
+//! The files under `tests/fixtures/wire/v4/` at the top of the repository
 //! are written by `tests/unit/wire_fixture_test.cpp`, which also checks
 //! on every run that the C++ structs still produce them. The values here
 //! repeat the ones in that file. Each test proves both directions: the
@@ -13,7 +13,9 @@ use planck_wire::{
     CancelOrder, CancelReason, CancelRejected, Canceled, Executed, Heartbeat, Liquidity,
     LoginAccepted, LoginRejectReason, LoginRejected, LoginRequest, Logout, MdAddOrder, MdDeleted,
     MdExecuted, MdMessage, Message, NewOrder, OrderAccepted, OrderRejected, OrderType, Packet,
-    PacketHeader, RejectCode, Side, TimeInForce, VenueMessage, next_frame,
+    PacketHeader, RecoveryMessage, RecoveryRejectReason, RecoveryRejected, RejectCode, ReplayBegin,
+    ReplayRequest, Side, SnapshotBegin, SnapshotEnd, SnapshotRequest, TimeInForce, VenueMessage,
+    next_frame,
 };
 
 const ORDER_ID: u64 = 0x0001_0000_0000_0007;
@@ -21,7 +23,7 @@ const RESTING_ID: u64 = 0x0001_0000_0000_0008;
 const T0: u64 = 1_700_000_000_000_000_000;
 
 fn fixture_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/wire/v3")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/wire/v4")
 }
 
 fn fixture(name: &str) -> Vec<u8> {
@@ -30,7 +32,7 @@ fn fixture(name: &str) -> Vec<u8> {
 }
 
 /// Every file this suite reads, in name order.
-const KNOWN: [&str; 18] = [
+const KNOWN: [&str; 25] = [
     "cancel_order",
     "cancel_rejected",
     "canceled",
@@ -49,6 +51,13 @@ const KNOWN: [&str; 18] = [
     "order_accepted",
     "order_entry_stream",
     "order_rejected",
+    "recovery_rejected",
+    "recovery_snapshot_stream",
+    "replay_begin",
+    "replay_request",
+    "snapshot_begin",
+    "snapshot_end",
+    "snapshot_request",
 ];
 
 // A message added on the C++ side arrives here as a new file. This fails
@@ -307,4 +316,80 @@ fn market_data_heartbeat() {
     assert_eq!(packet.header.stream_id, 2);
     assert_eq!(packet.messages().count(), 0);
     assert_eq!(packet.header.to_bytes().as_slice(), bytes);
+}
+
+// ---- market data recovery ----
+
+const SNAPSHOT_AT: u64 = 0x0000_0102_0304_0506;
+
+fn snapshot_begin() -> SnapshotBegin {
+    SnapshotBegin {
+        stream_id: 2,
+        last_sequence: SNAPSHOT_AT,
+        orders: 2,
+    }
+}
+
+fn snapshot_end() -> SnapshotEnd {
+    SnapshotEnd {
+        stream_id: 2,
+        last_sequence: SNAPSHOT_AT,
+    }
+}
+
+#[test]
+fn recovery_requests() {
+    check("snapshot_request", &SnapshotRequest::new(2));
+    check(
+        "replay_request",
+        &ReplayRequest::new(2, SNAPSHOT_AT + 1, 300),
+    );
+}
+
+#[test]
+fn recovery_answers() {
+    check("snapshot_begin", &snapshot_begin());
+    check("snapshot_end", &snapshot_end());
+    check(
+        "replay_begin",
+        &ReplayBegin {
+            stream_id: 2,
+            first_sequence: SNAPSHOT_AT + 1,
+            count: 3,
+        },
+    );
+    check(
+        "recovery_rejected",
+        &RecoveryRejected {
+            reason: RecoveryRejectReason::TooOld,
+        },
+    );
+}
+
+// A whole snapshot as it comes off the connection: the order that rested
+// first comes first.
+#[test]
+fn recovery_snapshot_stream_reads_as_begin_orders_end() {
+    let bytes = fixture("recovery_snapshot_stream");
+    let mut rest = bytes.as_slice();
+    let mut messages = Vec::new();
+    while let Some(frame) = next_frame(rest).unwrap() {
+        messages.push(RecoveryMessage::decode(frame).unwrap());
+        rest = &rest[frame.bytes.len()..];
+    }
+    assert!(rest.is_empty());
+    let second = MdAddOrder {
+        order_id: RESTING_ID + 1,
+        qty: 7,
+        ..md_add_order()
+    };
+    assert_eq!(
+        messages,
+        [
+            RecoveryMessage::SnapshotBegin(snapshot_begin()),
+            RecoveryMessage::Add(md_add_order()),
+            RecoveryMessage::Add(second),
+            RecoveryMessage::SnapshotEnd(snapshot_end()),
+        ]
+    );
 }

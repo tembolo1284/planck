@@ -43,7 +43,7 @@ show() {
     sed 's/^/    /' "$2"
 }
 
-base=$((44000 + ($$ % 2000) * 4))
+base=$((4000 + ($$ % 2000) * 4))
 "$bin/planckd" --listen "127.0.0.1:$base" --feed "127.0.0.1:$((base + 1))" \
     --retransmit "127.0.0.1:$((base + 2))" --symbols 1 --shards 1 > "$work/venue" 2>&1 &
 pids+=($!)

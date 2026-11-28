@@ -5,6 +5,7 @@
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
+#include <utility>
 #include <string_view>
 #include <type_traits>
 
@@ -26,7 +27,10 @@ static_assert(std::endian::native == std::endian::little,
 // says how long the venue lets a client stay silent.
 // Version 3: reports are numbered so that a client can ask for the ones it
 // missed, and a client order id that is not above the last one is ignored.
-inline constexpr std::uint16_t kProtocolVersion = 3;
+// Version 4: a subscriber can ask over TCP for a snapshot of a stream's
+// books and for market data messages it missed. Nothing that existed
+// before changed.
+inline constexpr std::uint16_t kProtocolVersion = 4;
 
 // Largest message in the protocol. Buffers of this size hold any message.
 inline constexpr std::size_t kMaxMessageSize = 48;
@@ -56,7 +60,37 @@ enum class MsgType : std::uint8_t {
     MdAddOrder = 0x40,
     MdExecuted = 0x41,
     MdDeleted = 0x42,
+
+    // Market data recovery, over TCP: see recovery.hpp.
+    SnapshotRequest = 0x50,   // subscriber to venue
+    ReplayRequest = 0x51,     // subscriber to venue
+    SnapshotBegin = 0x52,     // venue to subscriber
+    SnapshotEnd = 0x53,       // venue to subscriber
+    ReplayBegin = 0x54,       // venue to subscriber
+    RecoveryRejected = 0x55,  // venue to subscriber
 };
+
+// Why a recovery request was refused.
+enum class RecoveryRejectReason : std::uint8_t {
+    UnsupportedVersion = 0,
+    UnknownStream = 1,
+    // The messages asked for are no longer held. Take a snapshot instead.
+    TooOld = 2,
+    // More messages than the service gives for one request. Ask for fewer.
+    TooMany = 3,
+    // Asked too often, or while the last answer was still being sent.
+    Busy = 4,
+    // The service has no book it can vouch for just now.
+    NotReady = 5,
+    // The messages asked for have not been published yet.
+    NotYet = 6,
+};
+inline constexpr std::size_t kRecoveryRejectReasonCount = 7;
+
+// True for the six messages of market data recovery.
+[[nodiscard]] constexpr bool is_recovery(MsgType type) noexcept {
+    return std::to_underlying(type) >= 0x50 && std::to_underlying(type) <= 0x55;
+}
 
 // True for the messages a venue numbers for a session: see order_entry.hpp.
 // A client counts these, and nothing else, to know which report is which.

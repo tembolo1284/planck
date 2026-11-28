@@ -47,6 +47,18 @@ std::size_t message_size(MsgType type) noexcept {
             return sizeof(MdExecuted);
         case MsgType::MdDeleted:
             return sizeof(MdDeleted);
+        case MsgType::SnapshotRequest:
+            return sizeof(SnapshotRequest);
+        case MsgType::ReplayRequest:
+            return sizeof(ReplayRequest);
+        case MsgType::SnapshotBegin:
+            return sizeof(SnapshotBegin);
+        case MsgType::SnapshotEnd:
+            return sizeof(SnapshotEnd);
+        case MsgType::ReplayBegin:
+            return sizeof(ReplayBegin);
+        case MsgType::RecoveryRejected:
+            return sizeof(RecoveryRejected);
         case MsgType::None:
             return 0;
     }
@@ -79,6 +91,14 @@ Frame next_frame(std::span<const std::byte> buffer) noexcept {
 
 bool well_formed(const LoginRequest& message) noexcept {
     return message.reserved == 0 && message.reserved2 == 0;
+}
+
+bool well_formed(const SnapshotRequest&) noexcept {
+    return true;  // every byte is a field, and every value of each is allowed
+}
+
+bool well_formed(const ReplayRequest& message) noexcept {
+    return message.reserved == 0;
 }
 
 bool well_formed(const NewOrder& message) noexcept {

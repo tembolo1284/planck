@@ -348,6 +348,32 @@ are no longer complete (W-10).
 percent at any magnitude, 15 KiB. `record()` is a shift, an add and an
 increment. One writer, no locking.
 
+### recovery (`include/planck/recovery/`)
+
+How a subscriber that has lost its place gets it back (S-38). So far this
+is one class.
+
+- **`BookImage`**: the resting orders of one stream, kept up to date by
+  applying the stream's own messages, and able to write them out as a
+  snapshot at any message. Nobody asks a shard what its books hold. The
+  image is a subscriber like any other, so a snapshot cannot disagree with
+  the feed, and a shard is never interrupted to make one.
+- It keeps one list of every resting order in the order they started
+  resting, over all symbols, and an index from order id to list entry.
+  Replaying that list as `MdAddOrder` messages rebuilds every book with
+  the right order at the front of every price, because at a price the
+  first to arrive is the first to trade, a fill never moves an order, and
+  an order only ever leaves (W-109).
+- A message out of turn, or one that does not fit the books, breaks the
+  image for good: it says so, refuses everything after, and writes no
+  snapshot until it is reset. A copy that might be wrong is worth less
+  than none.
+- A subscriber uses the same class the other way round: `reset()`,
+  `restore()` each order of a snapshot, then `apply()` the feed.
+
+The service that owns one image per stream and answers requests over TCP
+is step 5b.
+
 ### journal (`include/planck/journal/`)
 
 The journal records **commands, not effects** (S-12). Matching is

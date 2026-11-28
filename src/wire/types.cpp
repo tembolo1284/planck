@@ -52,6 +52,18 @@ std::string_view to_string(MsgType type) noexcept {
             return "MdExecuted";
         case MsgType::MdDeleted:
             return "MdDeleted";
+        case MsgType::SnapshotRequest:
+            return "SnapshotRequest";
+        case MsgType::ReplayRequest:
+            return "ReplayRequest";
+        case MsgType::SnapshotBegin:
+            return "SnapshotBegin";
+        case MsgType::SnapshotEnd:
+            return "SnapshotEnd";
+        case MsgType::ReplayBegin:
+            return "ReplayBegin";
+        case MsgType::RecoveryRejected:
+            return "RecoveryRejected";
     }
     return "Unknown";
 }

@@ -3,10 +3,12 @@
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <span>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #include "planck/wire/codec.hpp"
@@ -56,6 +58,9 @@ std::string path_of(const char* name) {
 void expect_fixture(const char* name, const Bytes& bytes) {
     const std::string path = path_of(name);
     if (std::getenv("PLANCK_WRITE_FIXTURES") != nullptr) {
+        // A new protocol version starts with an empty directory, or none.
+        std::error_code ignored;
+        std::filesystem::create_directories(PLANCK_WIRE_FIXTURE_DIR, ignored);
         std::ofstream out{path, std::ios::binary | std::ios::trunc};
         out.write(reinterpret_cast<const char*>(bytes.data()),
                   static_cast<std::streamsize>(bytes.size()));
@@ -253,6 +258,66 @@ TEST(WireFixtures, MarketDataHeartbeat) {
     Bytes bytes;
     append(bytes, PacketHeader{.sequence = 1003, .count = 0, .stream_id = 2, .reserved = 0});
     expect_fixture("md_heartbeat", bytes);
+}
+
+// ---- market data recovery ----
+
+SnapshotBegin snapshot_begin() {
+    SnapshotBegin message{};
+    message.stream_id = 2;
+    message.last_sequence = 0x0000'0102'0304'0506;
+    message.orders = 2;
+    return message;
+}
+
+TEST(WireFixtures, RecoveryRequests) {
+    SnapshotRequest snapshot{};
+    snapshot.stream_id = 2;
+    EXPECT_EQ(snapshot.protocol_version, kProtocolVersion);
+    expect_message("snapshot_request", snapshot);
+
+    ReplayRequest replay{};
+    replay.stream_id = 2;
+    replay.first_sequence = 0x0000'0102'0304'0507;
+    replay.count = 300;
+    expect_message("replay_request", replay);
+}
+
+TEST(WireFixtures, RecoveryAnswers) {
+    expect_message("snapshot_begin", snapshot_begin());
+
+    SnapshotEnd end{};
+    end.stream_id = 2;
+    end.last_sequence = snapshot_begin().last_sequence;
+    expect_message("snapshot_end", end);
+
+    ReplayBegin replay{};
+    replay.stream_id = 2;
+    replay.first_sequence = 0x0000'0102'0304'0507;
+    replay.count = 3;
+    expect_message("replay_begin", replay);
+
+    RecoveryRejected rejected{};
+    rejected.reason = RecoveryRejectReason::TooOld;
+    expect_message("recovery_rejected", rejected);
+}
+
+// A whole snapshot as a subscriber reads it off the connection: the order
+// that rested first comes first.
+TEST(WireFixtures, RecoverySnapshotStream) {
+    MdAddOrder second = md_add_order();
+    second.order_id += 1;
+    second.qty = 7;
+    SnapshotEnd end{};
+    end.stream_id = 2;
+    end.last_sequence = snapshot_begin().last_sequence;
+
+    Bytes bytes;
+    append(bytes, snapshot_begin());
+    append(bytes, md_add_order());
+    append(bytes, second);
+    append(bytes, end);
+    expect_fixture("recovery_snapshot_stream", bytes);
 }
 
 }  // namespace

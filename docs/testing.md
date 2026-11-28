@@ -1,6 +1,6 @@
 # Testing
 
-383 tests. This page says how to run them, what each group proves, and what
+400 tests. This page says how to run them, what each group proves, and what
 is expected of new code.
 
 ## Running
@@ -37,20 +37,20 @@ Each test has a label. `-L` selects by it.
 
 | Label | Count | What it is | Programs |
 |-------|------:|------------|----------|
-| `unit` | 243 | One module at a time, deterministic, fast | `planck_unit_tests`, `planck_apps_tests`, `planck_bench_tests` |
-| `property` | 31 | Random runs against an independent model | `planck_property_tests` |
+| `unit` | 259 | One module at a time, deterministic, fast | `planck_unit_tests`, `planck_apps_tests`, `planck_bench_tests` |
+| `property` | 32 | Random runs against an independent model | `planck_property_tests` |
 | `integration` | 82 | More than one thread, or real sockets on loopback | `planck_integration_tests` |
 | `capi` | 21 | The C library, from C++, C and Python | `planck_capi_tests`, `planck_capi_smoke`, two scripts |
 | `e2e` | 2 | The programs as separate processes | `apps_smoke.sh`, `bench_smoke.sh` |
 | `tools` | 3 | The scripts and the house rules | `scripts_smoke.sh`, `check_style.py`, `test_tools.py` |
 | `rust` | 1 | The Rust codec in `rust/planck-wire`, run through `cargo test` | `cargo`. Left out where there is none. |
 
-Sanitizer builds run 382, because the Python test of the C library is
+Sanitizer builds run 399, because the Python test of the C library is
 skipped there. So does a machine without Python's `cffi`. A machine
 without `cargo` runs one fewer again.
 
-Fifteen of the unit tests, `WireFixtures.*`, compare every message with a
-file under `tests/fixtures/wire/v3/`, and the Rust tests read the same
+Eighteen of the unit tests, `WireFixtures.*`, compare every message with a
+file under `tests/fixtures/wire/v4/`, and the Rust tests read the same
 files. That is what keeps the two codecs the same. The files are part of
 the repository. `PLANCK_WRITE_FIXTURES=1` rewrites them from the C++ side:
 set it only when the wire format is meant to change.
@@ -135,7 +135,7 @@ at a time in a private copy of the repository, rebuilds, and confirms that
 a test fails.
 
 ```bash
-tools/seeded_bugs.py                # all 167, about 75 minutes on two CPUs
+tools/seeded_bugs.py                # all 186, about 85 minutes on two CPUs
 tools/seeded_bugs.py --only capi    # the ones whose label matches
 tools/seeded_bugs.py --list
 ```
@@ -157,7 +157,7 @@ the bug back. `tools_selftest` checks on every test run that each entry's
 pattern still occurs exactly once in the source, so the catalogue cannot
 silently rot.
 
-The catalogue is lopsided: 39 of its 167 entries are in `capi/` and `bench/`,
+The catalogue is lopsided: 39 of its 186 entries are in `capi/` and `bench/`,
 12 are from the session work in `gateway/`, 24 are for cancel on disconnect
 15 for heartbeats and silence and 37 for report recovery and repeated
 orders (W-51). Backfilling the older modules is open work.

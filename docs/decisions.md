@@ -20,7 +20,9 @@ these documents brought up to date.
 | 4a | Measure what a commit boundary would cost: time to durable, and the disk on its own | W-80 | done: F-34. Sandbox figures in `benchmarks.md`. Real hardware still to do. |
 | 4b | A commit boundary: nothing is told to anyone before it is durable. What the venue does when its journal fails. | D-12, D-13, W-70, W-71 | done: S-36, S-37, F-35. A switch, off by default: see D-12. |
 | 4c | Held reports that survive a restart | W-98 | next |
-| 5 | Feed snapshots and a separate, rate-limited recovery service | D-05, W-10, W-11, W-13 | |
+| 5a | What a snapshot is, on the wire and in memory: the recovery messages in both codecs, and a copy of the books made from the feed | D-05 | done: S-38. Protocol version 4. |
+| 5b | The recovery service: snapshots and missed messages over TCP, with limits | W-10, W-11 | next |
+| 5c | Subscribers that know when they are stale, and limits on the UDP retransmit port | W-10, W-11, W-13 | |
 | 6 | A failed market data consumer must not stop matching | W-21 | |
 | any time | Measure on real hardware | W-50 | |
 
@@ -45,12 +47,6 @@ and W-03 still exist in a narrower form.
 - **Alternative:** buffer out-of-order datagrams and request only the holes.
 - **Leaning:** keep until snapshots exist (D-05), then decide with loss measurements.
 - **Touches:** W-12.
-
-### D-05 Snapshots for the feed
-- **Today:** none. A subscriber must hear the stream from sequence 1 or from within the retransmit history.
-- **Alternatives:** a periodic snapshot on its own multicast group, or a snapshot on request over TCP.
-- **Leaning:** on request over TCP. It is simpler, and a late joiner is not latency sensitive.
-- **Touches:** W-10.
 
 ### D-06 Self-trade prevention
 - **Today:** none. Two orders from the same session match each other like any others.
@@ -162,3 +158,4 @@ and W-03 still exist in a narrower form.
 | S-35 | Report numbers belong to one run of the venue, named by an epoch that every `LoginAccepted` carries. A restart starts them again at 1 and holds nothing from before. | The numbers are given out by the gateway as reports arrive from the shards, and that interleaving is in no journal. Each shard's journal can rebuild its own reports but not the order a session saw them in, so numbers rebuilt after a restart would not be the ones clients counted. Saying so with an epoch is honest. Recording the gateway's stream is step 4. |
 | S-36 | The commit boundary is `planckd --durable`: nobody is told what a command did until that command is on disk. Reports and market events carry the sequence of the command that caused them, each shard has a mark that the recorder moves after every sync, and the gateway and the publisher take nothing from a shard past its mark. The shard itself never waits. Off by default. (Was D-12, in part.) | Without it a power cut leaves clients and subscribers believing in trades that the venue, rebuilt from its journal, never made. Holding at the consumers and not in the shard keeps matching off the disk's clock and needs no second queue: the rings already hold everything in order. Rejects the gateway makes itself are not held, since no shard did anything. A switch and not the default until the cost is known on a real disk. |
 | S-37 | A venue whose journal fails stops: `planckd` prints why, shuts down and exits 1. `--on-journal-failure continue` keeps the old behaviour, and is refused with `--durable`. (Was D-13.) | A venue that cannot record what it does should not be doing it. Stopping, not rejecting orders, because it needs nothing new on the wire and leaves no half-alive venue: a restart rebuilds from what the journal holds and cancels what was resting. With `--durable` that loses nothing anyone was told. `continue` with `--durable` would be a venue that matches and answers nobody. |
+| S-38 | A snapshot of a stream's books is made from the stream, not asked of a shard. `recovery::BookImage` applies the feed and can write, at any message, every resting order as an `MdAddOrder`, oldest first, between a `SnapshotBegin` and a `SnapshotEnd` that name the last message it includes. A subscriber applies those and then the feed from the next message. Recovery is over TCP, on a connection of its own, with a `ReplayRequest` for missed messages as well. Order entry protocol version 4. (Was D-05.) | A shard is never interrupted to describe its books, and a snapshot made from the stream cannot disagree with it. One list in arrival order is enough because time priority at a price is arrival order, a fill never moves an order, and an order only ever leaves. No new message is needed for an order in a snapshot, so a subscriber's book code has one path. TCP because a snapshot is large, and because a reply over UDP goes to whatever address the request claimed to come from. |

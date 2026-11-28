@@ -15,6 +15,9 @@
 //!   with [`next_frame`], then [`VenueMessage::decode`].
 //! - [`market_data`] is the UDP side. Hand each datagram to
 //!   [`Packet::parse`].
+//! - [`recovery`] is how a subscriber gets a snapshot of the books or the
+//!   messages it missed, over TCP. Cut the stream with [`next_frame`],
+//!   then [`RecoveryMessage::decode`].
 //!
 //! Nothing here allocates, does I/O or uses `unsafe`.
 //!
@@ -30,6 +33,7 @@ pub mod error;
 pub mod frame;
 pub mod market_data;
 pub mod order_entry;
+pub mod recovery;
 pub mod types;
 
 pub use codec::Message;
@@ -40,12 +44,17 @@ pub use order_entry::{
     CancelOrder, CancelRejected, Canceled, Executed, Heartbeat, LoginAccepted, LoginRejected,
     LoginRequest, Logout, NewOrder, OrderAccepted, OrderRejected, VenueMessage,
 };
+pub use recovery::{
+    RecoveryMessage, RecoveryRejected, ReplayBegin, ReplayRequest, SnapshotBegin, SnapshotEnd,
+    SnapshotRequest,
+};
 pub use types::{
-    CancelReason, Liquidity, LoginRejectReason, MsgType, OrderType, RejectCode, Side, TimeInForce,
+    CancelReason, Liquidity, LoginRejectReason, MsgType, OrderType, RecoveryRejectReason,
+    RejectCode, Side, TimeInForce,
 };
 
 /// `wire::kProtocolVersion`. A venue refuses a login that names another.
-pub const PROTOCOL_VERSION: u16 = 3;
+pub const PROTOCOL_VERSION: u16 = 4;
 
 /// Size of the header every message starts with.
 pub const HEADER_SIZE: usize = 4;

@@ -8,7 +8,7 @@ and offset given here.
 
 ## Common rules
 
-- Protocol version 3. A client that logs in with any other is refused.
+- Protocol version 4. A client that logs in with any other is refused.
 - Every integer is little-endian. There is no padding inside a message.
 - Reserved bytes must be zero when sent. The venue rejects a client message
   whose reserved bytes are not zero.
@@ -187,7 +187,7 @@ report anywhere, so send in order.
 
 | Offset | Size | Field | Meaning |
 |-------:|-----:|-------|---------|
-| 4 | 2 | `protocol_version` | 3 |
+| 4 | 2 | `protocol_version` | 4 |
 | 6 | 2 | reserved | |
 | 8 | 4 | `client_id` | Who you are, 1 to 65,535. One connection per client id at a time. |
 | 12 | 4 | reserved | |
@@ -396,7 +396,8 @@ Add on `MdAddOrder`, subtract on `MdExecuted` and remove at zero, remove on
 reference.
 
 You must start from sequence 1, or from within the venue's retransmit
-history. There are no snapshots (W-10, D-05).
+history. Snapshots are defined, under "Market data recovery" below, and not
+yet served (W-10).
 
 ### Recovering a gap
 
@@ -415,6 +416,113 @@ history (65,536 messages per stream by default) or not yet published. Ask
 again for the rest. `feed::Receiver` is a complete implementation.
 
 The retransmit port has no rate limit and answers anyone (W-11).
+
+## Market data recovery (TCP)
+
+For a subscriber that starts late, or has lost more of a stream than the
+retransmit history holds. It connects to the venue's recovery service over
+TCP and asks one of two questions. TCP, because an answer can be large and
+then goes only to whoever really asked (S-38).
+
+**The messages are final and both codecs have them. The service that
+answers them is step 5b of the plan and is not in `planckd` yet.** Until it
+is, they are a contract to build against.
+
+| You send | The venue answers |
+|----------|-------------------|
+| `SnapshotRequest` | `SnapshotBegin`, one `MdAddOrder` for every resting order, `SnapshotEnd` |
+| `ReplayRequest` | `ReplayBegin`, then `count` market data messages |
+| Either | or `RecoveryRejected` |
+
+Several requests may follow one another on a connection, each after the
+answer to the one before. A subscriber sends nothing else. Cut the stream
+into messages exactly as on an order entry connection.
+
+### A snapshot
+
+A snapshot is the books of one stream as they stood after the feed message
+numbered `last_sequence` and before the next.
+
+- **Its orders come oldest first**, over all the stream's symbols. Apply
+  them in the order they arrive, as if each were an `MdAddOrder` off the
+  feed, and every book has the right order at the front of every price.
+- **Then apply the feed from `last_sequence + 1`.** Throw away anything
+  older that you had buffered. If the live feed is already past that, ask
+  for the messages in between with a `ReplayRequest`, or by the UDP
+  retransmit.
+- `qty` is what is still open. `timestamp` is when the order first rested.
+- A stream that has published nothing has `last_sequence` 0 and no orders.
+- `SnapshotEnd` repeats `stream_id` and `last_sequence`. If it does not
+  match the `SnapshotBegin`, or the count of orders between them is not
+  `orders`, throw the snapshot away.
+
+**Until you have a snapshot and are applying the feed after it with no
+gap, your book is stale.** Say so to whatever uses it. A book that is
+quietly wrong is the failure this exists to prevent.
+
+### Recovery messages
+
+**SnapshotRequest**, type 0x50, 8 bytes
+
+| Offset | Size | Field | Meaning |
+|-------:|-----:|-------|---------|
+| 4 | 2 | `protocol_version` | 4 |
+| 6 | 2 | `stream_id` | The stream, which is the shard |
+
+**ReplayRequest**, type 0x51, 24 bytes
+
+| Offset | Size | Field | Meaning |
+|-------:|-----:|-------|---------|
+| 4 | 2 | `protocol_version` | 4 |
+| 6 | 2 | `stream_id` | The stream |
+| 8 | 8 | `first_sequence` | The feed sequence number of the first message you want |
+| 16 | 4 | `count` | How many |
+| 20 | 4 | reserved | 0 |
+
+**SnapshotBegin**, type 0x52, 24 bytes
+
+| Offset | Size | Field | Meaning |
+|-------:|-----:|-------|---------|
+| 4 | 2 | `stream_id` | The stream |
+| 6 | 2 | reserved | 0 |
+| 8 | 8 | `last_sequence` | The snapshot holds the effect of every feed message up to and including this one |
+| 16 | 4 | `orders` | How many `MdAddOrder` messages follow, before `SnapshotEnd` |
+| 20 | 4 | reserved | 0 |
+
+**SnapshotEnd**, type 0x53, 16 bytes
+
+| Offset | Size | Field | Meaning |
+|-------:|-----:|-------|---------|
+| 4 | 2 | `stream_id` | As in `SnapshotBegin` |
+| 6 | 2 | reserved | 0 |
+| 8 | 8 | `last_sequence` | As in `SnapshotBegin` |
+
+**ReplayBegin**, type 0x54, 24 bytes
+
+| Offset | Size | Field | Meaning |
+|-------:|-----:|-------|---------|
+| 4 | 2 | `stream_id` | The stream |
+| 6 | 2 | reserved | 0 |
+| 8 | 8 | `first_sequence` | The number of the first message that follows |
+| 16 | 4 | `count` | How many follow. Can be fewer than you asked for. |
+| 20 | 4 | reserved | 0 |
+
+**RecoveryRejected**, type 0x55, 8 bytes
+
+| Offset | Size | Field | Meaning |
+|-------:|-----:|-------|---------|
+| 4 | 1 | `reason` | See below |
+| 5 | 3 | reserved | 0 |
+
+| Reason | Name | Meaning |
+|-------:|------|---------|
+| 0 | UnsupportedVersion | Not protocol version 4 |
+| 1 | UnknownStream | The venue has no such stream |
+| 2 | TooOld | The messages are no longer held. Take a snapshot. |
+| 3 | TooMany | More than the service gives for one request. Ask for fewer. |
+| 4 | Busy | Asked too often, or before the last answer had gone |
+| 5 | NotReady | The service has no book it can vouch for just now |
+| 6 | NotYet | The messages have not been published yet |
 
 ## Journal (disk)
 
@@ -492,3 +600,14 @@ a correct client does, and that is a new version however small it looks.
 It went to version 3 when reports were numbered. `LoginRequest` and
 `LoginAccepted` both grew to 40 bytes, and a client order id stopped being
 the client's own business: the venue now reads it.
+
+It went to version 4 when market data recovery was added: six new
+messages, on a connection of their own. Nothing that existed before
+changed, and a version 3 client would work unaltered if the venue let it
+in. It does not, because one number for the whole protocol is simpler to
+reason about than one per connection type.
+
+Every message is also a file under `tests/fixtures/wire/v4/`, written by
+the C++ codec and read by the Rust one in `rust/planck-wire`. A change to
+the format means a new directory, new files and both codecs in the same
+commit.

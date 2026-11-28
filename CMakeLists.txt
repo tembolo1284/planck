@@ -130,6 +130,13 @@ add_library(planck_feed STATIC
 add_library(planck::feed ALIAS planck_feed)
 target_link_libraries(planck_feed PUBLIC planck_engine planck_net)
 
+# Market data recovery: a copy of the books made from the feed.
+add_library(planck_recovery STATIC
+    src/recovery/book_image.cpp
+)
+add_library(planck::recovery ALIAS planck_recovery)
+target_link_libraries(planck_recovery PUBLIC planck_wire planck_mem)
+
 add_library(planck_journal STATIC
     src/journal/format.cpp
     src/journal/reader.cpp

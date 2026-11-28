@@ -22,7 +22,7 @@ function(planck_add_test name)
     add_executable(${name} ${ARG_SOURCES})
     target_include_directories(${name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(${name} PRIVATE planck::gateway planck::feed planck::journal
-                                          GTest::gtest_main)
+                                          planck::recovery GTest::gtest_main)
     # A test that hangs is a failed test. Without a timeout CTest waits 25 minutes.
     gtest_discover_tests(${name} PROPERTIES LABELS ${ARG_LABEL} TIMEOUT 120 DISCOVERY_TIMEOUT 60)
 endfunction()
@@ -37,6 +37,7 @@ planck_add_test(planck_unit_tests LABEL unit SOURCES
     unit/order_book_test.cpp
     unit/wire_test.cpp
     unit/wire_fixture_test.cpp
+    unit/book_image_test.cpp
     unit/shard_test.cpp
     unit/net_test.cpp
     unit/perf_test.cpp
@@ -47,13 +48,14 @@ planck_add_test(planck_unit_tests LABEL unit SOURCES
 # The wire format as files, shared with rust/planck-wire. See
 # unit/wire_fixture_test.cpp.
 target_compile_definitions(planck_unit_tests PRIVATE
-    PLANCK_WIRE_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/wire/v3")
+    PLANCK_WIRE_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/wire/v4")
 
 # Randomized checks against an independent model. Scale with PLANCK_TEST_SCALE.
 planck_add_test(planck_property_tests LABEL property SOURCES
     property/book_differential_test.cpp
     property/shard_audit_test.cpp
     property/journal_replay_test.cpp
+    property/book_image_test.cpp
 )
 
 # More than one thread, or real sockets on the loopback interface.

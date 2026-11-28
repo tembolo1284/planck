@@ -92,6 +92,18 @@ wire_enum! {
         MdExecuted = 0x41,
         /// Market data.
         MdDeleted = 0x42,
+        /// Recovery, subscriber to venue.
+        SnapshotRequest = 0x50,
+        /// Recovery, subscriber to venue.
+        ReplayRequest = 0x51,
+        /// Recovery, venue to subscriber.
+        SnapshotBegin = 0x52,
+        /// Recovery, venue to subscriber.
+        SnapshotEnd = 0x53,
+        /// Recovery, venue to subscriber.
+        ReplayBegin = 0x54,
+        /// Recovery, venue to subscriber.
+        RecoveryRejected = 0x55,
     }
 }
 
@@ -101,9 +113,11 @@ impl MsgType {
     pub const fn size(self) -> usize {
         match self {
             Self::Heartbeat | Self::Logout => 4,
-            Self::LoginRejected => 8,
-            Self::CancelOrder | Self::OrderRejected | Self::CancelRejected => 16,
-            Self::MdDeleted => 24,
+            Self::LoginRejected | Self::SnapshotRequest | Self::RecoveryRejected => 8,
+            Self::CancelOrder | Self::OrderRejected | Self::CancelRejected | Self::SnapshotEnd => {
+                16
+            }
+            Self::MdDeleted | Self::ReplayRequest | Self::SnapshotBegin | Self::ReplayBegin => 24,
             Self::NewOrder | Self::OrderAccepted | Self::Canceled | Self::MdAddOrder => 32,
             Self::LoginRequest | Self::LoginAccepted | Self::MdExecuted => 40,
             Self::Executed => 48,
@@ -121,6 +135,20 @@ impl MsgType {
                 | Self::Executed
                 | Self::Canceled
                 | Self::CancelRejected
+        )
+    }
+
+    /// True for the six messages of market data recovery.
+    #[must_use]
+    pub const fn is_recovery(self) -> bool {
+        matches!(
+            self,
+            Self::SnapshotRequest
+                | Self::ReplayRequest
+                | Self::SnapshotBegin
+                | Self::SnapshotEnd
+                | Self::ReplayBegin
+                | Self::RecoveryRejected
         )
     }
 
@@ -208,6 +236,24 @@ wire_enum! {
     }
 }
 
+wire_enum! {
+    /// Why a recovery request was refused.
+    RecoveryRejectReason {
+        UnsupportedVersion = 0,
+        UnknownStream = 1,
+        /// The messages asked for are no longer held. Take a snapshot.
+        TooOld = 2,
+        /// More messages than the service gives for one request.
+        TooMany = 3,
+        /// Asked too often, or while the last answer was still being sent.
+        Busy = 4,
+        /// The service has no book it can vouch for just now.
+        NotReady = 5,
+        /// The messages asked for have not been published yet.
+        NotYet = 6,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,7 +269,7 @@ mod tests {
                 known += 1;
             }
         }
-        assert_eq!(known, 15);
+        assert_eq!(known, 21);
         assert_eq!(MsgType::from_u8(0), None);
     }
 
@@ -239,6 +285,18 @@ mod tests {
     }
 
     #[test]
+    fn recovery_is_six_messages_and_none_of_them_is_a_report() {
+        let recovery: Vec<MsgType> = (0..=u8::MAX)
+            .filter_map(MsgType::from_u8)
+            .filter(|msg_type| msg_type.is_recovery())
+            .collect();
+        assert_eq!(recovery.len(), 6);
+        assert!(recovery.iter().all(|msg_type| !msg_type.is_report()));
+        assert!(recovery.iter().all(|msg_type| !msg_type.is_market_data()));
+        assert!(!MsgType::MdAddOrder.is_recovery());
+    }
+
+    #[test]
     fn enums_refuse_the_first_value_past_their_end() {
         assert_eq!(Side::from_u8(2), None);
         assert_eq!(OrderType::from_u8(2), None);
@@ -247,6 +305,7 @@ mod tests {
         assert_eq!(CancelReason::from_u8(3), None);
         assert_eq!(Liquidity::from_u8(2), None);
         assert_eq!(LoginRejectReason::from_u8(5), None);
+        assert_eq!(RecoveryRejectReason::from_u8(7), None);
         assert_eq!(RejectCode::Busy.name(), "Busy");
     }
 }

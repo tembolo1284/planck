@@ -85,7 +85,7 @@ echo "==> planck-bench"
     2> "$out/bench.log" | tee "$out/bench.csv" | pretty
 
 if [ "$venue" -eq 1 ]; then
-    base=$((40000 + ($$ % 2000) * 4))
+    base=$((4000 + ($$ % 2000) * 4))
     venue_arguments=(--listen "127.0.0.1:$base" --feed "127.0.0.1:$((base + 1))"
                      --retransmit "127.0.0.1:$((base + 3))" --stats 0)
     [ -n "$venue_cpus" ] && venue_arguments+=(--cpus "$venue_cpus")

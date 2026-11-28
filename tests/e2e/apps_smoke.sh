@@ -206,9 +206,9 @@ expect venue2.log '^shard 0 replayed 3 commands$' "shard 0 was not rebuilt from 
 # no close, no heartbeat. The connection stays open until the end of this
 # script. The venue must give up on it by itself.
 exec 9<>"/dev/tcp/127.0.0.1/$order_port" || fail "could not open a raw connection"
-# LoginRequest: length 40, type 1, protocol 3, client 2, token 2002, and no
+# LoginRequest: length 40, type 1, protocol 4, client 2, token 2002, and no
 # earlier reports asked for.
-printf '\x28\x00\x01\x00\x03\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00' >&9
+printf '\x28\x00\x01\x00\x04\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00' >&9
 printf '\xd2\x07\x00\x00\x00\x00\x00\x00' >&9
 printf '\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00' >&9
 # NewOrder: length 32, type 0x10, symbol 2, buy, limit, id 6, price 400, qty 5,

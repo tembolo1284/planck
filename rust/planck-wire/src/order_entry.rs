@@ -222,7 +222,13 @@ impl VenueMessage {
             | MsgType::CancelOrder
             | MsgType::MdAddOrder
             | MsgType::MdExecuted
-            | MsgType::MdDeleted) => {
+            | MsgType::MdDeleted
+            | MsgType::SnapshotRequest
+            | MsgType::ReplayRequest
+            | MsgType::SnapshotBegin
+            | MsgType::SnapshotEnd
+            | MsgType::ReplayBegin
+            | MsgType::RecoveryRejected) => {
                 return Err(WireError::WrongType {
                     expected: MsgType::Heartbeat,
                     got,
