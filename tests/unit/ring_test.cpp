@@ -95,6 +95,35 @@ TEST_F(RingTest, DrainSeesEverythingQueued) {
     EXPECT_EQ(drain_all(), (std::vector<int>{2, 3, 4}));
 }
 
+TEST_F(RingTest, DrainWhileStopsAtTheFirstElementNotReady) {
+    for (int value = 1; value <= 4; ++value) {
+        ASSERT_TRUE(ring_.try_push(value));
+    }
+    std::vector<int> taken;
+    const auto keep = [&taken](const int& value) noexcept { taken.push_back(value); };
+
+    // Nothing ready: nothing is taken, and nothing is lost.
+    EXPECT_EQ(ring_.drain_while(10, [](const int&) noexcept { return false; }, keep), 0U);
+    EXPECT_TRUE(taken.empty());
+
+    // 3 is not ready. 4 is, but it is behind 3 and must wait.
+    const auto ready = [](const int& value) noexcept { return value != 3; };
+    EXPECT_EQ(ring_.drain_while(10, ready, keep), 2U);
+    EXPECT_EQ(taken, (std::vector<int>{1, 2}));
+    EXPECT_EQ(ring_.drain_while(10, ready, keep), 0U);
+    // What was taken is free again for the producer.
+    EXPECT_TRUE(ring_.try_push(5));
+    EXPECT_TRUE(ring_.try_push(6));
+    EXPECT_FALSE(ring_.try_push(7));
+
+    // And never more than it was told to take.
+    const auto always = [](const int&) noexcept { return true; };
+    EXPECT_EQ(ring_.drain_while(1, always, keep), 1U);
+    EXPECT_EQ(taken, (std::vector<int>{1, 2, 3}));
+    EXPECT_EQ(drain_all(), (std::vector<int>{4, 5, 6}));
+    EXPECT_EQ(ring_.drain_while(10, always, keep), 0U);
+}
+
 TEST_F(RingTest, PushAllIsAllOrNothing) {
     ASSERT_TRUE(ring_.try_push(1));
     ASSERT_TRUE(ring_.try_push(2));

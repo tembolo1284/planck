@@ -57,7 +57,9 @@ protected:
 
     void start(PublisherConfig config) {
         shard_ = std::make_unique<engine::Shard>();
-        ASSERT_EQ(shard_->init(test::small_shard()), Status::Ok);
+        engine::ShardConfig shard_config = test::small_shard();
+        shard_config.journal_ring_capacity = journal_ring_;
+        ASSERT_EQ(shard_->init(shard_config), Status::Ok);
         pointers_ = {shard_.get()};
 
         tap_ = net::Socket{};
@@ -158,6 +160,9 @@ protected:
     net::Endpoint tap_endpoint_{};
     net::Endpoint server_{};
     std::uint64_t next_id_ = 1;
+    // Not zero: the shard journals. Nothing here records the journal, so a
+    // test that wants a command to be durable says so itself.
+    std::uint32_t journal_ring_ = 0;
     // What captured() has read off the tap so far.
     std::uint64_t tap_messages_ = 0;
     std::uint64_t tap_heartbeats_ = 0;
@@ -185,6 +190,9 @@ TEST(PublisherConfigTest, RejectsBadConfigurations) {
         << "one destination per shard";
     EXPECT_EQ(init_with([](PublisherConfig& c) { c.history_messages = 1000; }), Status::InvalidArgument);
     EXPECT_EQ(init_with([](PublisherConfig& c) { c.history_messages = 16; }), Status::InvalidArgument);
+    EXPECT_EQ(init_with([](PublisherConfig& c) { c.hold_until_durable = true; }),
+              Status::InvalidArgument)
+        << "waiting for the disk, on a shard that has none";
     EXPECT_EQ(init_with([](PublisherConfig& c) { c.heartbeat_interval = core::Nanos{0}; }),
               Status::InvalidArgument);
 }
@@ -209,6 +217,38 @@ TEST_F(FeedTest, EveryEventGoesOutNumberedFromOne) {
     EXPECT_EQ(header_of(datagrams[0]).stream_id, 2);
     EXPECT_EQ(publisher_->next_sequence(0), 6U);
     EXPECT_EQ(publisher_->stats().messages, 5U);
+}
+
+TEST_F(FeedTest, WithHoldingNothingIsPublishedBeforeItsCommandIsOnDisk) {
+    journal_ring_ = 1U << 10;
+    PublisherConfig config;
+    config.hold_until_durable = true;
+    start(config);
+
+    publish_adds(3);
+    EXPECT_EQ(publisher_->stats().messages, 0U) << "published before the disk had it";
+    EXPECT_EQ(publisher_->next_sequence(0), 1U);
+
+    // The disk has all but the last command.
+    shard_->note_durable(shard_->sequence() - 1);
+    while (publisher_->poll() != 0) {
+    }
+    EXPECT_EQ(publisher_->stats().messages, 2U);
+
+    shard_->note_durable(shard_->sequence());
+    while (publisher_->poll() != 0) {
+    }
+    EXPECT_EQ(publisher_->stats().messages, 3U);
+
+    // Held and then sent is still in order and numbered from one.
+    Receiver receiver;
+    init_receiver(receiver);
+    Delivered delivered;
+    for (const auto& datagram : captured()) {
+        static_cast<void>(receiver.ingest(datagram, delivered));
+    }
+    ASSERT_EQ(delivered.sequences.size(), 3U);
+    EXPECT_TRUE(delivered.contiguous_from(1));
 }
 
 TEST_F(FeedTest, PacksManyMessagesPerDatagramWithoutSplittingAny) {

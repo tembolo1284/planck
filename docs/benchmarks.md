@@ -53,6 +53,13 @@ Every figure is nanoseconds for one operation.
 | `shard.*.journal` | The same with journaling on. The difference is all that journaling costs the matching thread. |
 | `shard.*.disconnect` | The same with cancel on disconnect on, as a venue runs. The difference is what keeping each session's list of resting orders costs. |
 | `shard_thread.*` | A shard on its own thread, as in the venue. From the moment a command is stamped to the moment its first report is read back, with one command in flight at a time. Two ring hops and the match. |
+| `journal.commit_1`, `journal.commit_64`, `journal.commit_4096` | What it costs to make records safe: append that many, write them and wait for the disk to confirm. One sample is one commit. Nearly all of it is the disk, so this measures the disk under `--journal-dir`, not planck. It takes a thousandth of the samples the other rows take, because a sync is slow. |
+
+The journal rows write a file named `planck-bench-PID.journal` in
+`--journal-dir` and remove it afterwards. Without the option that is
+`$TMPDIR` or `/tmp`, which is often memory and not a disk at all: a sync
+there costs nothing and the rows mean nothing. Name a directory on the
+disk you care about. Through `scripts/bench.sh`, pass it after `--`.
 
 ## planck-loadgen
 
@@ -155,6 +162,70 @@ sessions at a fixed 20,000 orders a second: 9.8 microseconds at the median
 from send to answer and 27 at p99. From the due time, 10.2 and 64. Five
 busy threads on two CPUs, so again a check that the tool works and no more.
 
+### Time to durable, development sandbox, 2026-11-27
+
+The question behind D-12: if the venue told nobody anything until a command
+was safe on disk, how much would that add to every answer? Two tools answer
+it. Both must be pointed at the disk the journal will live on.
+
+`planck-bench --filter journal.disk --journal-dir DIR` times a commit on
+its own. On the sandbox's virtual disk, ext4, a Release build, microseconds:
+
+| Row | p50 | p99 | p99.9 | max |
+|-----|----:|----:|------:|----:|
+| journal.commit_1 | 96 | 222 | 296 | 433 |
+| journal.commit_64 | 164 | 343 | 531 | 844 |
+| journal.commit_4096 | 1,123 | 2,621 | 5,867 | 24,842 |
+
+So a sync costs about a tenth of a millisecond here whether it covers one
+record or 64. That is what makes committing in groups worth doing.
+
+`planckd --journal DIR --stats 1` prints `stats durable`: how long each
+record waited from the recorder taking it to the end of the sync that
+covered it. With `planck-loadgen --rate 20000 --orders 40000` against one
+shard, about 39,000 commands a second, microseconds:
+
+| `--journal-sync` | durable p50 | durable p99 | durable p99.9 | sync p50 | sync p99 |
+|------------------|------------:|------------:|--------------:|---------:|---------:|
+| 10 (the default) | 5,636 | 10,224 | 11,272 | 541 | 1,114 |
+| 1 | 754 | 1,737 | 4,981 | 311 | 1,180 |
+| 0, sync after every write | 172 | 606 | 3,080 | 156 | 401 |
+
+How to read it:
+
+- At the default, a record waits half the interval on average and the
+  whole of it at worst. The interval is the cost, not the disk.
+- At 0 the recorder syncs as fast as the disk allows, and whatever arrives
+  during one sync is covered by the next. A record then waits about one
+  sync: 0.17 ms at the median here. That is the floor on this disk, and it
+  is what holding answers until they are durable would add.
+- For scale, an order took about 0.2 ms from send to answer in the same
+  runs. On this machine a durable answer would roughly double that.
+
+These are from a shared virtual machine with a virtual disk. They show the
+shape and that the tools work. Disks differ by a factor of a hundred: an
+NVMe drive with power-loss protection confirms a sync in tens of
+microseconds, a consumer SSD may take milliseconds, and some virtual disks
+confirm at once without having written anything. Measure the real one.
+
+### What `--durable` costs, development sandbox, 2026-11-28
+
+The same load as above, `planck-loadgen --rate 20000 --orders 40000`
+against one shard, from send to answer, in microseconds:
+
+| Venue | p50 | p90 | p99 | p99.9 |
+|-------|----:|----:|----:|------:|
+| `--journal DIR` | 207 | 320 | 414 | 1,061 |
+| `--journal DIR --durable` | 492 | 702 | 2,871 | 6,242 |
+
+So on this virtual disk a durable answer takes about 0.3 ms longer at the
+median, which is two syncs' worth: the one in progress when the command
+arrives, and the one that covers it. The tail grows more, because every
+stall of the disk is now a stall of every answer waiting on it. The same
+warning applies as above: a shared virtual machine, a virtual disk. The
+figure that decides D-12 is the one from the real disk.
+
 ### Real hardware
 
-Not measured yet. See W-50.
+Not measured yet. See W-50. For durability, run the two commands above on
+the machine and disk that will hold the journal, and put the tables here.

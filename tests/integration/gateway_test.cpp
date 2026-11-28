@@ -58,6 +58,8 @@ protected:
         first.cancel_on_disconnect = cancel_on_disconnect_;
         engine::ShardConfig second = shard_config(5, kSpreads);
         second.cancel_on_disconnect = cancel_on_disconnect_;
+        first.journal_ring_capacity = journal_ring_;
+        second.journal_ring_capacity = journal_ring_;
         ASSERT_EQ(shards_[0]->init(first), Status::Ok);
         ASSERT_EQ(shards_[1]->init(second), Status::Ok);
         pointers_ = {shards_[0].get(), shards_[1].get()};
@@ -113,6 +115,9 @@ protected:
     // Most tests are about the gateway alone and leave orders where they
     // lie. The ones about disconnects turn this on and start again.
     bool cancel_on_disconnect_ = false;
+    // Not zero: the shards journal. Nothing in these tests records the
+    // journal, so a test that wants a command to be durable says so itself.
+    std::uint32_t journal_ring_ = 0;
 };
 
 TEST(GatewayConfigTest, RejectsBadConfigurations) {
@@ -161,6 +166,9 @@ TEST(GatewayConfigTest, RejectsBadConfigurations) {
     EXPECT_EQ(holding(0, 4), Status::InvalidArgument);
     EXPECT_EQ(holding(8, 65'536), Status::OutOfRange);
     EXPECT_EQ(holding(1U << 20, 32), Status::OutOfRange) << "more than a gateway may hold";
+    EXPECT_EQ(init_with([](GatewayConfig& c) { c.hold_until_durable = true; }),
+              Status::InvalidArgument)
+        << "waiting for the disk, on shards that have none";
     static constexpr std::uint64_t kTooFew[100] = {};
     EXPECT_EQ(init_with([](GatewayConfig& c) { c.last_order_ids = kTooFew; }),
               Status::InvalidArgument)
@@ -1372,6 +1380,57 @@ TEST_F(GatewayTest, AVenueToldOfEarlierOrderIdsKnowsARepeat) {
     EXPECT_EQ(last->resume(Gateway::kMaxSessionId, 0, 0).last_client_order_id, 7U);
     const auto bob = client();
     EXPECT_EQ(bob->resume(2, 0, 0).last_client_order_id, 0U);
+}
+
+// ---- the commit boundary ----
+
+TEST_F(GatewayTest, WithHoldingNoAnswerLeavesBeforeItsCommandIsOnDisk) {
+    journal_ring_ = 1U << 10;
+    GatewayConfig config;
+    config.hold_until_durable = true;
+    start(config);
+    engine::Shard& shard = *shards_[0];
+    const auto alice = client();
+    alice->login(1);  // not a report: no shard did anything
+
+    alice->send(limit(3, core::Side::Buy, 950, 1, 1));
+    EXPECT_TRUE(alice->quiet()) << "answered before the disk had it";
+    EXPECT_EQ(shard.stats().accepted, 1U) << "the order is matched at once. Only the telling waits.";
+    EXPECT_GT(gateway_->stats().durable_waits, 0U);
+    const std::uint64_t first = shard.sequence();
+
+    alice->send(limit(3, core::Side::Buy, 950, 1, 2));
+    EXPECT_TRUE(alice->quiet());
+    const std::uint64_t second = shard.sequence();
+    ASSERT_EQ(second, first + 1);
+
+    // A reject the gateway makes itself has nothing to wait for.
+    alice->send(limit(9, core::Side::Buy, 950, 1, 3));
+    EXPECT_EQ(alice->expect<wire::OrderRejected>().reason, wire::RejectCode::UnknownSymbol);
+
+    // The disk has everything before the first order, and nothing changes.
+    shard.note_durable(first - 1);
+    EXPECT_TRUE(alice->quiet());
+
+    // The disk has the first order. Its answer goes, and the second waits.
+    shard.note_durable(first);
+    EXPECT_EQ(alice->expect<wire::OrderAccepted>().client_order_id, 1U);
+    EXPECT_TRUE(alice->quiet()) << "the second answer overtook its command";
+
+    shard.note_durable(second);
+    EXPECT_EQ(alice->expect<wire::OrderAccepted>().client_order_id, 2U);
+    EXPECT_EQ(alice->next_report(), 4U);
+}
+
+TEST_F(GatewayTest, WithoutHoldingAnAnswerDoesNotWaitForTheDisk) {
+    journal_ring_ = 1U << 10;
+    start({});
+    const auto alice = client();
+    alice->login(1);
+    alice->send(limit(3, core::Side::Buy, 950, 1, 1));
+    EXPECT_EQ(alice->expect<wire::OrderAccepted>().client_order_id, 1U);
+    EXPECT_EQ(shards_[0]->durable(), 0U) << "nothing was ever durable, and it was answered anyway";
+    EXPECT_EQ(gateway_->stats().durable_waits, 0U);
 }
 
 }  // namespace

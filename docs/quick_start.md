@@ -29,7 +29,7 @@ sudo apt install g++ clang cmake ninja-build python3 python3-cffi
 ./build.sh test --checked
 ```
 
-This configures `build/gcc-checked/`, builds everything and runs 370 tests.
+This configures `build/gcc-checked/`, builds everything and runs 383 tests.
 It should end with `100% tests passed`. "checked" is an optimised build with
 every contract tested at run time, which is the right one for tests.
 
@@ -143,8 +143,7 @@ C program needs. `capi/tests/capi_smoke.c` is a complete example, and
 | `build/ holds an old build made without presets` | An older checkout built straight into `build/`. Run `rm -rf build`. |
 | `ninja is not installed or not on PATH` | Install Ninja. The presets use it. |
 | Configure hangs or fails fetching GoogleTest | No network. Install `libgtest-dev`, version 1.14 or later. |
-| 369 tests, not 370 | Python's `cffi` is not installed. Harmless. |
-| One fewer again, and no `rust_wire` | `cargo` is not installed. Harmless unless you are changing the wire protocol. |
+| 382 tests, not 383 | Python's `cffi` is not installed, or `cargo` is not. Harmless: the test that needs it is left out. |
 | `FeedMulticast` reported as skipped | This host does not route multicast. Harmless. |
 | `clang-asan` or `clang-tsan` fails to link | Clang's sanitizer runtime is missing. Install `libclang-rt-dev`. |
 | A test fails only when the machine is busy | Tell us. Several such bugs were real (F-04 to F-06 in weaknesses.md). |

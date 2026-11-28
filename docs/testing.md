@@ -1,6 +1,6 @@
 # Testing
 
-370 tests. This page says how to run them, what each group proves, and what
+383 tests. This page says how to run them, what each group proves, and what
 is expected of new code.
 
 ## Running
@@ -37,25 +37,23 @@ Each test has a label. `-L` selects by it.
 
 | Label | Count | What it is | Programs |
 |-------|------:|------------|----------|
-| `unit` | 241 | One module at a time, deterministic, fast | `planck_unit_tests`, `planck_apps_tests`, `planck_bench_tests` |
-| `property` | 23 | Random runs against an independent model | `planck_property_tests` |
-| `integration` | 79 | More than one thread, or real sockets on loopback | `planck_integration_tests` |
+| `unit` | 243 | One module at a time, deterministic, fast | `planck_unit_tests`, `planck_apps_tests`, `planck_bench_tests` |
+| `property` | 31 | Random runs against an independent model | `planck_property_tests` |
+| `integration` | 82 | More than one thread, or real sockets on loopback | `planck_integration_tests` |
 | `capi` | 21 | The C library, from C++, C and Python | `planck_capi_tests`, `planck_capi_smoke`, two scripts |
 | `e2e` | 2 | The programs as separate processes | `apps_smoke.sh`, `bench_smoke.sh` |
 | `tools` | 3 | The scripts and the house rules | `scripts_smoke.sh`, `check_style.py`, `test_tools.py` |
-| `rust` | 1 | The Rust codec, against the fixture files | `cargo test` in `rust/planck-wire/` |
+| `rust` | 1 | The Rust codec in `rust/planck-wire`, run through `cargo test` | `cargo`. Left out where there is none. |
 
-Sanitizer builds run 369, because the Python test of the C library is
-skipped there. So does a machine without Python's `cffi`. A machine without
-`cargo` runs one fewer again: `rust_wire` is not registered there.
+Sanitizer builds run 382, because the Python test of the C library is
+skipped there. So does a machine without Python's `cffi`. A machine
+without `cargo` runs one fewer again.
 
-`rust_wire` is one CTest entry that runs 30 Rust tests. To see them one by
-one, or to run them without CMake:
-
-```bash
-cargo test --manifest-path rust/planck-wire/Cargo.toml
-cargo clippy --manifest-path rust/planck-wire/Cargo.toml --all-targets
-```
+Fifteen of the unit tests, `WireFixtures.*`, compare every message with a
+file under `tests/fixtures/wire/v3/`, and the Rust tests read the same
+files. That is what keeps the two codecs the same. The files are part of
+the repository. `PLANCK_WRITE_FIXTURES=1` rewrites them from the C++ side:
+set it only when the wire format is meant to change.
 
 ### unit (`tests/unit/`)
 
@@ -68,7 +66,6 @@ cargo clippy --manifest-path rust/planck-wire/Cargo.toml --all-targets
 | `ladder_bitmap_test.cpp` | Finding the next occupied price level |
 | `order_book_test.cpp` | Every matching rule: priority, partial fills, IOC, FOK, market orders, bands, capacity, cancels |
 | `wire_test.cpp` | Every message: size, round trip, truncation, bad type, reserved bytes, plus golden bytes that pin the format |
-| `wire_fixture_test.cpp` | Every message, a stream of them and two datagrams, compared byte for byte with the files in `tests/fixtures/wire/`. The Rust tests read the same files. |
 | `shard_test.cpp` | A shard driven by hand: reports, market events, stalls, journaling, replay, sessions closing |
 | `net_test.cpp` | Address parsing, TCP and UDP sockets, the poller |
 | `perf_test.cpp` | Histogram buckets and percentiles |
@@ -138,7 +135,7 @@ at a time in a private copy of the repository, rebuilds, and confirms that
 a test fails.
 
 ```bash
-tools/seeded_bugs.py                # all 135, about 55 minutes on two CPUs
+tools/seeded_bugs.py                # all 167, about 75 minutes on two CPUs
 tools/seeded_bugs.py --only capi    # the ones whose label matches
 tools/seeded_bugs.py --list
 ```
@@ -160,7 +157,7 @@ the bug back. `tools_selftest` checks on every test run that each entry's
 pattern still occurs exactly once in the source, so the catalogue cannot
 silently rot.
 
-The catalogue is lopsided: 39 of its 135 entries are in `capi/` and `bench/`,
+The catalogue is lopsided: 39 of its 167 entries are in `capi/` and `bench/`,
 12 are from the session work in `gateway/`, 24 are for cancel on disconnect
 15 for heartbeats and silence and 37 for report recovery and repeated
 orders (W-51). Backfilling the older modules is open work.

@@ -65,16 +65,22 @@ printf '# client token\n1 1001\n2 0x7d2   # 2002\n3 3003\n' > "$work/clients"
 
 # Two shards, so that routing by symbol and one feed stream per shard are
 # both exercised. Symbol S trades on shard S mod 2.
+# start_venue LOG [more options for planckd]
 start_venue() {
+    local log="$1"
+    shift
     "$bin/planckd" --clients "$work/clients" --listen "127.0.0.1:$order_port" \
         --feed "127.0.0.1:$quiet_feed_port" \
         --retransmit "127.0.0.1:$retransmit_port" --shards 2 --symbols 4 --orders 4096 \
-        --huge off --journal "$work/journal" --heartbeat 400 --idle-timeout 2000 \
-        > "$work/$1" 2>&1 &
+        --huge off --journal "$work/journal" --heartbeat 400 --idle-timeout 2000 "$@" \
+        > "$work/$log" 2>&1 &
     venue_pid=$!
-    wait_for "$1" '^ready$'
+    wait_for "$log" '^ready$'
 }
 start_venue venue.log
+expect venue.log '^journal in .*, synced within 10 ms$' "the journal's default sync interval changed"
+expect venue.log '^durable: no\. ' "a venue not asked to be durable says that it is"
+expect venue.log '^if the journal fails the venue stops$' "the venue does not say what a failed journal does"
 expect venue.log '^shard 1 replayed 0 commands$' "a first start found something to replay"
 expect venue.log '^clients: 3 listed in ' "the venue did not read its clients file"
 expect venue.log '^clients: one heard nothing from for 2000 ms is disconnected$' \
@@ -186,7 +192,12 @@ expect dump.log '^7 .* session=2 closed$' "the taker's departure is not in the j
 
 # ---- And comes back ----
 
-start_venue venue2.log
+# The second life tells nobody anything until it is on disk. Everything
+# below must work exactly as it did before, only later by one sync.
+start_venue venue2.log --durable
+expect venue2.log '^journal in .*, synced within 0 ms$' "--durable did not make the journal sync at once"
+expect venue2.log '^durable: nobody is told what a command did until it is on disk$' \
+    "the venue did not say that it holds answers for the disk"
 expect venue2.log '^shard 1 replayed 7 commands$' "shard 1 was not rebuilt from its journal"
 expect venue2.log '^shard 0 replayed 3 commands$' "shard 0 was not rebuilt from its journal"
 
@@ -315,9 +326,71 @@ expect venue2.log '^stats durable records=14 p50_ns=[0-9]+ .* sync_max_ns=[0-9]+
     "the venue did not report how long its records took to be safe"
 expect venue2.log '^stats gateway .* idle_timeouts=1 login_timeouts=0 ' \
     "the venue did not count the client it gave up on"
-expect venue2.log '^stats gateway .* recovered=2 recoveries=2 recovery_gaps=0 duplicate_orders=1$' \
+expect venue2.log '^stats gateway .* recovered=2 recoveries=2 recovery_gaps=0 duplicate_orders=1 ' \
     "the venue did not count the reports it sent again, or the order it ignored"
+expect venue2.log '^stats gateway .* durable_waits=[0-9]+$' "the venue does not count its waits for the disk"
 exec 9>&-
 expect venue2.log '^stats latency reports=' "no latency was measured"
+
+# ---- options that contradict one another ----
+
+"$bin/planckd" --durable > "$work/bad1.log" 2>&1
+[ $? -eq 2 ] || fail "--durable with no journal must be refused"
+expect bad1.log 'needs --journal' "the refusal must say what is missing"
+"$bin/planckd" --journal "$work/none" --durable --on-journal-failure continue > "$work/bad2.log" 2>&1
+[ $? -eq 2 ] || fail "a durable venue that carries on without its journal must be refused"
+"$bin/planckd" --on-journal-failure sometimes > "$work/bad3.log" 2>&1
+[ $? -eq 2 ] || fail "--on-journal-failure takes stop or continue and nothing else"
+[ ! -e "$work/none" ] || fail "a venue that refused its options made a journal directory"
+
+# ---- a journal that can no longer be written ----
+
+# A limit on the size of a file stands in for a full disk: with the signal
+# for it ignored, a write past the limit fails as a write to a full disk
+# does. The venue runs with --durable, so the promise under test is the
+# whole point of it: whatever a client was told is in the journal.
+(
+    ulimit -f 16
+    trap '' XFSZ
+    exec "$bin/planckd" --clients "$work/clients" --listen "127.0.0.1:$order_port" \
+        --feed "127.0.0.1:$quiet_feed_port" --retransmit "127.0.0.1:$retransmit_port" \
+        --shards 2 --symbols 4 --orders 4096 --huge off --journal "$work/journal" --durable \
+        > "$work/venue3.log" 2>&1
+) &
+venue_pid=$!
+wait_for venue3.log '^ready$'
+before="$(sed -n 's/^shard 1 replayed \([0-9]*\) commands.*/\1/p' "$work/venue3.log")"
+
+# 600 orders in symbol 1 are more than 16 KiB of journal. The client is cut
+# off when the venue stops, so it fails, and that is as it should be.
+for _ in $(seq 1 600); do echo "buy 1 1 990"; done |
+    "$bin/planck-client" --connect "127.0.0.1:$order_port" --client-id 1 --token 1001 \
+    > "$work/flood.log" 2>&1
+# The venue must stop by itself, and soon.
+for _ in $(seq 1 100); do
+    kill -0 "$venue_pid" 2>/dev/null || break
+    sleep 0.1
+done
+kill -0 "$venue_pid" 2>/dev/null && fail "a venue whose journal had failed went on running"
+wait "$venue_pid"
+venue_status=$?
+venue_pid=""
+[ "$venue_status" -eq 1 ] || fail "a venue whose journal failed exited with $venue_status, not 1"
+expect venue3.log 'THE JOURNAL HAS FAILED\. The venue is stopping' \
+    "the venue did not say why it stopped"
+told="$(grep -c '^accepted \|^rejected ' "$work/flood.log")"
+[ "$told" -ge 100 ] || fail "the journal failed before the test had told the client much ($told)"
+[ "$told" -lt 600 ] || fail "every order was answered, so the journal never failed"
+
+# What the journal holds is what the venue did, and every answer the client
+# was given is among it.
+start_venue venue4.log
+after="$(sed -n 's/^shard 1 replayed \([0-9]*\) commands.*/\1/p' "$work/venue4.log")"
+[ $((after - before)) -ge "$told" ] ||
+    fail "the client was told of $told orders and the journal holds $((after - before)) new commands"
+echo "journal failure: the client was told of $told orders, the journal holds $((after - before)) new commands"
+kill "$venue_pid"
+wait "$venue_pid" 2>/dev/null
+venue_pid=""
 
 echo "PASS"

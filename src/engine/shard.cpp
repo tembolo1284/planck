@@ -553,6 +553,7 @@ void Shard::report(core::SessionId session, const T& message) noexcept {
     slot.ingress_tsc = active_.ingress_tsc;
     slot.session = session;
     slot.length = sizeof(T);
+    slot.commit = static_cast<std::uint32_t>(sequence_);
     std::memcpy(slot.bytes.data(), static_cast<const void*>(&message), sizeof(T));
     ++report_count_;
 }
@@ -565,6 +566,7 @@ void Shard::publish(const T& message) noexcept {
     }
     MarketEvent& slot = market_stage_[market_count_];
     slot.length = sizeof(T);
+    slot.commit = static_cast<std::uint32_t>(sequence_);
     std::memcpy(slot.bytes.data(), static_cast<const void*>(&message), sizeof(T));
     ++market_count_;
 }

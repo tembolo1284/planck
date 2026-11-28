@@ -56,6 +56,14 @@ Status validate(const GatewayConfig& config) noexcept {
         config.last_order_ids.size() != std::size_t{Gateway::kMaxSessionId} + 1) {
         return Status::InvalidArgument;
     }
+    if (config.hold_until_durable) {
+        // A shard with no journal never says that anything is durable.
+        for (const engine::Shard* const shard : config.shards) {
+            if (shard != nullptr && shard->initialised() && !shard->journaling()) {
+                return Status::InvalidArgument;
+            }
+        }
+    }
     return Status::Ok;
 }
 
@@ -136,6 +144,7 @@ Status Gateway::init(const GatewayConfig& config) noexcept {
         std::memcpy(last_order_id_.data(), config.last_order_ids.data(),
                     last_order_id_.size() * sizeof(std::uint64_t));
     }
+    hold_until_durable_ = config.hold_until_durable;
     retain_reports_ = config.retain_reports;
     retain_sessions_ = config.retain_sessions;
     // Never zero, which a client sends to mean "no earlier connection".
@@ -555,12 +564,26 @@ std::size_t Gateway::route_reports() noexcept {
     for (engine::Shard* const shard : shards_) {
         // One counter read per batch. Every report in it is picked up now.
         const std::uint64_t now_tsc = (latency_ != nullptr) ? sys::tsc_now() : 0;
-        routed += shard->reports().drain(kMaxReportsPerShard, [this, now_tsc](const engine::Report& r) noexcept {
-            if (latency_ != nullptr && r.ingress_tsc != 0 && now_tsc >= r.ingress_tsc) {
-                latency_->record(now_tsc - r.ingress_tsc);
-            }
-            deliver(r.session, {r.bytes.data(), r.length});
-        });
+        // Read once: what was durable when this pass began. A report whose
+        // command came later waits, and so does everything behind it.
+        const std::uint64_t durable = hold_until_durable_ ? shard->durable() : 0;
+        bool waiting = false;
+        routed += shard->reports().drain_while(
+            kMaxReportsPerShard,
+            [this, durable, &waiting](const engine::Report& r) noexcept {
+                if (hold_until_durable_ && !engine::durable_by(r.commit, durable)) {
+                    waiting = true;
+                    return false;
+                }
+                return true;
+            },
+            [this, now_tsc](const engine::Report& r) noexcept {
+                if (latency_ != nullptr && r.ingress_tsc != 0 && now_tsc >= r.ingress_tsc) {
+                    latency_->record(now_tsc - r.ingress_tsc);
+                }
+                deliver(r.session, {r.bytes.data(), r.length});
+            });
+        stats_.durable_waits += waiting ? 1U : 0U;
     }
     return routed;
 }

@@ -101,7 +101,10 @@ struct Report {
     std::uint64_t ingress_tsc = 0;
     core::SessionId session{};
     std::uint16_t length = 0;
-    std::uint32_t reserved = 0;
+    // Which command caused this: the low 32 bits of its JournalEntry
+    // sequence. A consumer that tells nobody anything before it is safe on
+    // disk compares it with Shard::durable(), using durable_by().
+    std::uint32_t commit = 0;
     std::array<std::byte, wire::kMaxMessageSize> bytes{};
 };
 
@@ -118,12 +121,23 @@ static_assert(sizeof(wire::MdDeleted) <= kMaxMarketMessageSize);
 struct MarketEvent {
     std::uint16_t length = 0;
     std::uint16_t reserved = 0;
-    std::uint32_t reserved2 = 0;
+    // As Report::commit.
+    std::uint32_t commit = 0;
     std::array<std::byte, kMaxMarketMessageSize> bytes{};
 };
 
 static_assert(sizeof(MarketEvent) == 48);
 static_assert(std::is_trivially_copyable_v<MarketEvent>);
+
+// True if the command a Report or MarketEvent names by `commit` is covered
+// by `durable`, the sequence of the last command known to be on disk. Only
+// 32 bits of the sequence travel with each message, so this is right as
+// long as a shard is never 2^31 commands ahead of its journal. It cannot
+// be: what is ahead sits in the journal ring and in one write of the
+// recorder, a few thousand commands at most.
+[[nodiscard]] constexpr bool durable_by(std::uint32_t commit, std::uint64_t durable) noexcept {
+    return static_cast<std::int32_t>(commit - static_cast<std::uint32_t>(durable)) <= 0;
+}
 
 }  // namespace planck::engine
 

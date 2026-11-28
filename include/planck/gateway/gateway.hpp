@@ -77,6 +77,13 @@ struct GatewayConfig {
     // order sent again after the restart is still known for a repeat.
     std::span<const std::uint64_t> last_order_ids{};
 
+    // Tell no client anything a shard did until the command that caused it
+    // is safe on disk: hold each report until Shard::durable() has reached
+    // it. Every shard must then be journaling, with a recorder running, or
+    // nothing would ever be sent. Rejects the gateway makes itself are not
+    // held: no shard did anything.
+    bool hold_until_durable = false;
+
     // Who may log in. If null, any client id from 1 to 65,535 may, and the
     // token is ignored: fine for tests and a closed lab, nowhere else. The
     // table must outlive the gateway and must not change while it runs.
@@ -132,6 +139,9 @@ struct GatewayStats {
     std::uint64_t recovery_gaps = 0;
     // Orders ignored because their client order id was not above the last.
     std::uint64_t duplicate_orders = 0;
+    // Passes in which a shard had reports ready that could not be sent yet,
+    // because the commands behind them were not yet on disk.
+    std::uint64_t durable_waits = 0;
     // Connections dropped for sending bytes that are not the protocol.
     std::uint64_t protocol_errors = 0;
     // Connections dropped for not reading their reports fast enough.
@@ -340,6 +350,7 @@ private:
     std::size_t dirty_count_ = 0;
     // Connections that are still being sent held reports.
     std::size_t behind_count_ = 0;
+    bool hold_until_durable_ = false;
     std::uint64_t epoch_ = 0;
     // Reports held per session, sessions that can have any, how many do,
     // and the room itself: one block of retain_reports_ reports for each.

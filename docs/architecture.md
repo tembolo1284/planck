@@ -201,11 +201,6 @@ is in the struct is what is on the wire, and encode and decode are one
 `static_assert`s pin every size and offset, so an accidental layout change
 fails the build.
 
-The same protocol exists a second time, in Rust, as `rust/planck-wire/`.
-Nothing in the venue uses it. It is for programs outside this repository
-that read the feed or send orders. The two are held together by the files
-in `tests/fixtures/wire/`, which both test suites check (S-36).
-
 ### engine (`include/planck/engine/`)
 
 `Shard`: one matching thread and everything it owns. `messages.hpp` defines
@@ -375,22 +370,39 @@ the shard knows the order it handled commands in and the time it gave each.
   order capacity, symbols and bands). A journal only replays into the
   configuration that wrote it (W-74).
 
-**Durability is asynchronous** (D-12). The shard answers first and the
-recorder writes after. A process crash loses nothing, since the kernel has
-the data. A power cut can lose up to one sync interval of commands that
-clients were already told about (W-70). If the disk fails, matching carries
-on and the journal stops being true (W-71, D-13).
+**Durability is asynchronous by default** (D-12). The shard answers first
+and the recorder writes after. A process crash loses nothing, since the
+kernel has the data. A power cut can lose up to one sync interval of
+commands that clients were already told about (W-70).
 
-### apps, bench, capi, rust
+**The commit boundary** (S-36) is the alternative, `planckd --durable`.
+The shard does not change: it matches at once and never waits for a disk.
+What changes is when anyone hears of it:
+
+- Every `Report` and `MarketEvent` carries `commit`, the low 32 bits of
+  the journal sequence of the command that caused it.
+- Each shard has a mark, `Shard::durable()`: the sequence of the last
+  command known to be on disk. The recorder moves it, after each sync and
+  never before.
+- The gateway and the publisher take from a shard's rings with
+  `drain_while`, which stops at the first message whose command is past
+  the mark. That message and everything behind it wait in the ring, in
+  order, until a later pass.
+
+So the rings between the shard and its consumers are also the queue of
+things not yet safe to say, and nothing is copied or reordered to hold it.
+The price of that is backpressure: a disk that stalls fills those rings,
+and then the shard stops (W-104).
+
+**If the journal fails** the recorder tells every shard
+(`Shard::journal_failed()`), the mark stops moving, and `planckd` shuts the
+venue down (S-37). The library only reports the failure. What to do about
+it is the program's decision.
+
+### apps, bench, capi
 
 Outside the library. See [operations.md](operations.md),
-[benchmarks.md](benchmarks.md) and [c_api.md](c_api.md). For `rust/`, see
-"Other languages" in [protocol.md](protocol.md).
-
-There are now two ways in for another language, and they are for different
-jobs. `capi/` puts the matching engine inside your process: books, no
-network. `rust/planck-wire/` lets your process talk to a running venue
-over its sockets: network, no engine.
+[benchmarks.md](benchmarks.md) and [c_api.md](c_api.md).
 
 ## Startup and shutdown in planckd
 

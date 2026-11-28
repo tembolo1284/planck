@@ -67,6 +67,10 @@ Status Publisher::init(const PublisherConfig& config) noexcept {
         if (shard == nullptr || !shard->initialised()) {
             return Status::InvalidArgument;
         }
+        // A shard with no journal never says that anything is durable.
+        if (config.hold_until_durable && !shard->journaling()) {
+            return Status::InvalidArgument;
+        }
         Stream& stream = streams_[i];
         const auto history = arena_.allocate_array<engine::MarketEvent>(config.history_messages);
         if (history.empty()) {
@@ -91,6 +95,7 @@ Status Publisher::init(const PublisherConfig& config) noexcept {
     }
 
     history_mask_ = config.history_messages - 1;
+    hold_until_durable_ = config.hold_until_durable;
     // Heartbeat interval in counter ticks, so the hot loop compares two
     // counter readings and never converts to nanoseconds.
     heartbeat_ticks_ = static_cast<std::uint64_t>(
@@ -127,8 +132,14 @@ void Publisher::run(const std::atomic<bool>& stop) noexcept {
 
 std::size_t Publisher::publish(Stream& stream) noexcept {
     PLANCK_EXPECT(packet_.count == 0);
-    const std::size_t taken = stream.shard->market().drain(
-        kMaxEventsPerPoll, [this, &stream](const engine::MarketEvent& event) noexcept {
+    // Read once: what was durable when this pass began.
+    const std::uint64_t durable = hold_until_durable_ ? stream.shard->durable() : 0;
+    const std::size_t taken = stream.shard->market().drain_while(
+        kMaxEventsPerPoll,
+        [this, durable](const engine::MarketEvent& event) noexcept {
+            return !hold_until_durable_ || engine::durable_by(event.commit, durable);
+        },
+        [this, &stream](const engine::MarketEvent& event) noexcept {
             // Keep it for retransmission first, then put it on the wire.
             stream.history[stream.next_sequence & history_mask_] = event;
             append(stream, event);

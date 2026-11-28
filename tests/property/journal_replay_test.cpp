@@ -1,7 +1,10 @@
 #include <gtest/gtest.h>
 
+#include <sys/resource.h>
+
 #include <algorithm>
 #include <array>
+#include <csignal>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -365,6 +368,7 @@ TEST_F(JournalRecovery, ReplayShowsTheHighestOrderIdOfEachSession) {
     Session again;
     ASSERT_EQ(again.start(dir_.path(), journaling_shard()), Status::Ok);
     EXPECT_EQ(again.replayed.records, 6U);
+    EXPECT_EQ(again.shard->durable(), 6U) << "what a shard was rebuilt from is on disk";
     EXPECT_EQ(again.commands_shown, 6U);
     EXPECT_EQ(again.order_ids[4], 9U);
     EXPECT_EQ(again.order_ids[311], 12U);
@@ -458,6 +462,100 @@ TEST_F(JournalTimes, ARecordWaitsFromWhenItWasTakenToTheSyncThatCoversIt) {
     ASSERT_EQ(run_.recorder->poll(), 0U);
     EXPECT_EQ(recorder.durable_times().count(), 6U);
     EXPECT_EQ(recorder.durable_times().max(), 10 * kMilli);
+}
+
+TEST_F(JournalTimes, NothingIsDurableUntilItsSyncHasFinished) {
+    ASSERT_EQ(run_.start(dir_.path(), journaling_shard(), core::Nanos{10 * kMilli}), Status::Ok);
+    engine::Shard& shard = *run_.shard;
+    EXPECT_EQ(shard.durable(), 0U);
+    EXPECT_FALSE(shard.journal_failed());
+    command();
+    command();
+    ASSERT_EQ(run_.recorder->poll(), 2U);
+    EXPECT_EQ(shard.durable(), 0U) << "written is not synced";
+
+    command();
+    g_now_ns += 10 * kMilli;
+    ASSERT_EQ(run_.recorder->poll(), 1U);
+    EXPECT_EQ(run_.recorder->stats().syncs, 1U);
+    EXPECT_EQ(shard.durable(), 3U);
+    EXPECT_EQ(shard.sequence(), 3U);
+
+    // A fourth is matched and written, and is not yet safe.
+    command();
+    ASSERT_EQ(run_.recorder->poll(), 1U);
+    EXPECT_EQ(shard.durable(), 3U);
+    run_.stop();  // a clean shutdown syncs
+    EXPECT_EQ(shard.durable(), 4U);
+}
+
+TEST(CommitBoundary, EveryReportAndEventNamesTheCommandThatCausedIt) {
+    const auto shard = std::make_unique<engine::Shard>();
+    ASSERT_EQ(shard->init(test::small_shard()), Status::Ok);
+    // Two orders that rest, then one that trades with the first.
+    ASSERT_TRUE(shard->commands().try_push(test::new_order(1, 3, core::Side::Sell, 1000, 1, 1)));
+    ASSERT_TRUE(shard->commands().try_push(test::new_order(1, 3, core::Side::Sell, 1001, 1, 2)));
+    ASSERT_TRUE(shard->commands().try_push(test::new_order(2, 3, core::Side::Buy, 1000, 1, 1)));
+    ASSERT_EQ(shard->poll(), 3U);
+
+    std::vector<std::uint32_t> reports;
+    engine::Report report;
+    while (shard->reports().try_pop(report)) {
+        reports.push_back(report.commit);
+    }
+    // Accepted, accepted, then the third command's accept and both fills.
+    EXPECT_EQ(reports, (std::vector<std::uint32_t>{1, 2, 3, 3, 3}));
+
+    std::vector<std::uint32_t> events;
+    engine::MarketEvent event;
+    while (shard->market().try_pop(event)) {
+        events.push_back(event.commit);
+    }
+    EXPECT_EQ(events, (std::vector<std::uint32_t>{1, 2, 3}));
+}
+
+TEST(CommitBoundary, DurableByComparesAcrossTheWrapOfThirtyTwoBits) {
+    using engine::durable_by;
+    EXPECT_TRUE(durable_by(5, 5));
+    EXPECT_TRUE(durable_by(5, 6));
+    EXPECT_FALSE(durable_by(6, 5));
+    EXPECT_FALSE(durable_by(1, 0)) << "nothing is durable before anything is";
+    // Only the low half of a sequence travels. Command 2^32 + 3:
+    const std::uint64_t wrap = std::uint64_t{1} << 32;
+    EXPECT_FALSE(durable_by(3, wrap + 2));
+    EXPECT_TRUE(durable_by(3, wrap + 3));
+    EXPECT_TRUE(durable_by(0xFFFF'FFFF, wrap)) << "the command before the wrap is older";
+    EXPECT_FALSE(durable_by(0, wrap - 1)) << "the command at the wrap is newer";
+}
+
+TEST_F(JournalTimes, AJournalThatCannotBeWrittenSaysSoToItsShard) {
+    ASSERT_EQ(run_.start(dir_.path(), journaling_shard(), core::Nanos{0}), Status::Ok);
+    engine::Shard& shard = *run_.shard;
+    // A limit on the size of a file stands in for a full disk. With the
+    // signal for it ignored, a write past the limit fails as a write to a
+    // full disk does.
+    struct rlimit before {};
+    ASSERT_EQ(::getrlimit(RLIMIT_FSIZE, &before), 0);
+    const auto old_handler = std::signal(SIGXFSZ, SIG_IGN);
+    const struct rlimit small {8192, before.rlim_max};
+    ASSERT_EQ(::setrlimit(RLIMIT_FSIZE, &small), 0);
+    for (int i = 0; i < 2000 && !run_.recorder->failed(); ++i) {
+        command();
+        static_cast<void>(run_.recorder->poll());
+    }
+    ASSERT_EQ(::setrlimit(RLIMIT_FSIZE, &before), 0);
+    static_cast<void>(std::signal(SIGXFSZ, old_handler));
+
+    ASSERT_TRUE(run_.recorder->failed()) << "2000 commands fitted in 8 KiB";
+    EXPECT_TRUE(shard.journal_failed());
+    const std::uint64_t durable = shard.durable();
+    EXPECT_GT(durable, 50U);
+    EXPECT_LT(durable, shard.sequence()) << "a command that was never written counts as safe";
+    // And it stays there, whatever the shard goes on to do.
+    command();
+    static_cast<void>(run_.recorder->poll());
+    EXPECT_EQ(shard.durable(), durable);
+    EXPECT_EQ(run_.recorder->poll(), 0U);
 }
 
 TEST_F(JournalTimes, TheTimeASyncTakesIsMeasuredAndIsPartOfTheWait) {

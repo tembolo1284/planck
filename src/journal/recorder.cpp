@@ -49,6 +49,13 @@ Status Recorder::init(const RecorderConfig& config) noexcept {
         if (stream.writer.next_sequence() != (shard->sequence() + 1)) {
             return Status::Protocol;
         }
+        // What the file already holds is what the shard was rebuilt from.
+        // Make sure of it, and say so: the shard's consumers may now tell
+        // the world about anything up to here.
+        if (const Status status = stream.writer.sync(); !ok(status)) {
+            return status;
+        }
+        shard->note_durable(shard->sequence());
         stream.shard = shard;
         stream.unsynced = false;
         stats_.truncated_bytes += stream.writer.truncated_bytes();
@@ -177,6 +184,9 @@ void Recorder::sync_all() noexcept {
             durable_times_.record(safe - waiting.taken_ns, waiting.records);
         }
         stream.waiting_count = 0;
+        // The commit boundary. Only now may anyone be told what these
+        // commands did.
+        stream.shard->note_durable(stream.writer.next_sequence() - 1);
     }
 }
 
@@ -184,6 +194,11 @@ void Recorder::fail(Status status) noexcept {
     if (!failed_) {
         failed_ = true;
         error_ = status;
+        // Every shard, not only the one whose file it was: the recorder
+        // stops as a whole.
+        for (std::size_t i = 0; i < stream_count_; ++i) {
+            streams_[i].shard->note_journal_failed();
+        }
     }
 }
 

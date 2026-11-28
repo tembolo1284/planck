@@ -17,7 +17,9 @@ these documents brought up to date.
 | 2 | Cancel on disconnect, and at restart | D-01, D-14, W-01 | done: S-27 to S-30, F-23 |
 | 3a | Heartbeats, and dropping a connection that has gone silent | W-03 | done: S-31, S-32, F-25, F-26 |
 | 3b | Report sequence numbers, report recovery, idempotent orders | W-04 | done: S-33, S-34, S-35, F-27, F-28 |
-| 4 | A commit boundary: nothing is told to anyone before it is durable. Measure the cost first. Held reports that survive a restart. | D-12, D-13, W-70, W-71, W-80, W-98 | next |
+| 4a | Measure what a commit boundary would cost: time to durable, and the disk on its own | W-80 | done: F-34. Sandbox figures in `benchmarks.md`. Real hardware still to do. |
+| 4b | A commit boundary: nothing is told to anyone before it is durable. What the venue does when its journal fails. | D-12, D-13, W-70, W-71 | done: S-36, S-37, F-35. A switch, off by default: see D-12. |
+| 4c | Held reports that survive a restart | W-98 | next |
 | 5 | Feed snapshots and a separate, rate-limited recovery service | D-05, W-10, W-11, W-13 | |
 | 6 | A failed market data consumer must not stop matching | W-21 | |
 | any time | Measure on real hardware | W-50 | |
@@ -76,19 +78,13 @@ and W-03 still exist in a narrower form.
 - **Alternative:** yield, which is faster but keeps every thread at 100 percent of a core.
 - **Leaning:** keep. An unpinned venue is for development, and `--idle yield` or `--idle spin` is one flag away.
 
-### D-12 When a command counts as durable
-- **Today:** asynchronous. The shard answers at once, and a recorder thread writes the journal behind it, forcing the disk every 10 ms by default. The matching thread never waits for a disk.
-- **Alternative A:** group commit. Hold each report until the sync that covers its command. Nothing a client was told can be lost, at the cost of adding the sync time to every order.
-- **Alternative B:** replicate each command to a second machine before answering, and keep the disk asynchronous. This is what most fast venues do.
-- **Leaning:** keep asynchronous as the default, and add A as a switch for anyone who wants it. B is a project of its own.
-- **Measured so far:** journaling costs the matching thread nothing visible (`shard.rest` against `shard.rest.journal` in `benchmarks.md`). What alternative A would add, the time for a command to reach the disk, is not measured yet.
-- **Touches:** W-70, W-80.
-
-### D-13 What the venue does when its journal fails
-- **Today:** matching carries on and `planckd` prints an error. The journal stops describing the venue.
-- **Alternative:** stop taking orders the moment the journal fails, and reject new ones with a reason.
-- **Leaning:** the alternative. A venue that cannot record what it does should not be doing it. Left as it is for now because rejecting needs a path from the recorder back to the gateway.
-- **Touches:** W-71.
+### D-12 Whether a venue is durable by default
+- **Today:** a switch. `planckd --durable` tells nobody what a command did until it is on disk (S-36). Without it the shard answers at once and the recorder writes behind it, forcing the disk every 10 ms.
+- **Alternative:** make `--durable` the default, with a flag to turn it off.
+- **Alternative B, still open:** replicate each command to a second machine before answering, and keep the disk asynchronous. This is what most fast venues do. A project of its own, after step 4.
+- **Leaning:** decide from numbers. If a sync on the production disk costs tens of microseconds, make it the default: nobody should have to ask for a venue that keeps its word. If it costs milliseconds, leave it a switch.
+- **Measured so far:** only in the sandbox, on a virtual disk. A sync takes about 0.1 ms whether it covers one record or 64, and a record is safe 0.17 ms after it is taken at the median with the recorder syncing as fast as the disk allows. Measured end to end there, an order goes from 0.21 ms to 0.49 ms at the median with `--durable` and from 0.41 ms to 2.9 ms at p99. See `benchmarks.md`. These figures decide nothing until they are repeated on the real disk (W-80).
+- **Touches:** W-70, W-80, W-103, W-104.
 
 ### D-15 How much of planck the C library covers
 - **Today:** the matching engine only. One shard on the caller's thread: submit, cancel, read reports and market events, query the book.
@@ -164,4 +160,5 @@ and W-03 still exist in a narrower form.
 | S-33 | Every report to a session is numbered, from 1, across its connections. The numbers are not on the wire: `LoginAccepted` says what the next one is and the client counts. The gateway holds each session's latest reports in memory (`--retain-reports`, 1024) and a client that says at login which number it expects next is sent the rest first. Order entry protocol version 3. | It is the least that lets a client on a bad line know what happened to its orders. Counting costs no bytes and no change to any report, and TCP makes it exact. Holding a fixed number per session keeps memory bounded and off the heap. A client that asks for more than is held is told by where the numbers resume, not refused, because it still needs what there is. |
 | S-34 | An order is carried out at most once. A session's client order ids must go up, the gateway remembers the highest, and a `NewOrder` that is not above it is ignored without an answer. An id is used as soon as the gateway reads it. After a restart the highest ids come from the journals. | A client that cannot tell whether an order arrived can send it again and be right either way. The gateway judges, not a shard, because only it sees one session's orders in the order they were sent. No answer to a repeat, because the answer is the original's report, which the client can ask for. One number per session is all it costs. |
 | S-35 | Report numbers belong to one run of the venue, named by an epoch that every `LoginAccepted` carries. A restart starts them again at 1 and holds nothing from before. | The numbers are given out by the gateway as reports arrive from the shards, and that interleaving is in no journal. Each shard's journal can rebuild its own reports but not the order a session saw them in, so numbers rebuilt after a restart would not be the ones clients counted. Saying so with an epoch is honest. Recording the gateway's stream is step 4. |
-| S-36 | The wire protocol has a second implementation, in Rust, kept in this repository as `rust/planck-wire/`. It is a native codec, not a binding to the C library. The two implementations are held together by fixture files that both test suites check byte for byte. | Three Rust programs need to talk to a venue: maxwell reads the feed, a risk engine reads fills, a desk screen sends orders. A binding would have put a C++ build and `unsafe` in each of them, and the C library has no sockets in it anyway (W-90). The codec lives here, not with its first user, because the format is planck's and a protocol change should land with its Rust half in one commit. |
+| S-36 | The commit boundary is `planckd --durable`: nobody is told what a command did until that command is on disk. Reports and market events carry the sequence of the command that caused them, each shard has a mark that the recorder moves after every sync, and the gateway and the publisher take nothing from a shard past its mark. The shard itself never waits. Off by default. (Was D-12, in part.) | Without it a power cut leaves clients and subscribers believing in trades that the venue, rebuilt from its journal, never made. Holding at the consumers and not in the shard keeps matching off the disk's clock and needs no second queue: the rings already hold everything in order. Rejects the gateway makes itself are not held, since no shard did anything. A switch and not the default until the cost is known on a real disk. |
+| S-37 | A venue whose journal fails stops: `planckd` prints why, shuts down and exits 1. `--on-journal-failure continue` keeps the old behaviour, and is refused with `--durable`. (Was D-13.) | A venue that cannot record what it does should not be doing it. Stopping, not rejecting orders, because it needs nothing new on the wire and leaves no half-alive venue: a restart rebuilds from what the journal holds and cancels what was resting. With `--durable` that loses nothing anyone was told. `continue` with `--durable` would be a venue that matches and answers nobody. |

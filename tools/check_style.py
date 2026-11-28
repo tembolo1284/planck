@@ -87,10 +87,12 @@ def check_file(root, relative):
 
 
 def skipped(path, name):
-    """Directories that hold no source: the fixed names, anything hidden, and
-    any build tree, whatever it is called."""
+    """Directories that hold no source: the fixed names, anything hidden, any
+    CMake build tree whatever it is called, and anything marked as a cache,
+    which is what cargo does to its target directory."""
     return (name in SKIP_DIRECTORIES or name.startswith(".")
-            or os.path.exists(os.path.join(path, "CMakeCache.txt")))
+            or os.path.exists(os.path.join(path, "CMakeCache.txt"))
+            or os.path.exists(os.path.join(path, "CACHEDIR.TAG")))
 
 
 def files_under(root):

@@ -37,6 +37,13 @@ struct PublisherConfig {
     core::Nanos heartbeat_interval{1'000'000'000};
     std::uint8_t multicast_ttl = 1;
 
+    // Publish nothing a shard did until the command that caused it is safe
+    // on disk: hold each event until Shard::durable() has reached it. Every
+    // shard must then be journaling, with a recorder running. Without this
+    // a power cut can leave subscribers having seen trades that the venue,
+    // rebuilt from its journal, never made.
+    bool hold_until_durable = false;
+
     bool pin = false;
     std::size_t cpu = 0;
     engine::IdlePolicy idle = engine::IdlePolicy::Spin;
@@ -132,6 +139,7 @@ private:
     Packet packet_{};
     net::Socket requests_{};
     std::uint64_t history_mask_ = 0;
+    bool hold_until_durable_ = false;
     std::uint64_t heartbeat_ticks_ = 0;
     engine::IdlePolicy idle_ = engine::IdlePolicy::Spin;
     PublisherStats stats_{};

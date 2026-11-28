@@ -131,6 +131,30 @@ public:
         return count;
     }
 
+    // The same, stopping short of the first element that `ready` refuses.
+    // That element and the ones behind it stay queued, in order, for a
+    // later call. For a consumer that may not act on an element yet.
+    template <typename Ready, typename F>
+        requires std::is_nothrow_invocable_r_v<bool, Ready&, const T&> &&
+                 std::is_nothrow_invocable_v<F&, const T&>
+    std::size_t drain_while(std::size_t max, Ready&& ready, F&& fn) noexcept {
+        PLANCK_EXPECT(consumer_.slots != nullptr);
+        const std::uint64_t head = consumer_.head.load(std::memory_order_relaxed);
+        const std::size_t count = std::min(available(head, max), max);
+        std::size_t taken = 0;
+        for (; taken < count; ++taken) {
+            const T& element = consumer_.slots[(head + taken) & consumer_.mask];
+            if (!ready(element)) {
+                break;
+            }
+            fn(element);
+        }
+        if (taken != 0) {
+            consumer_.head.store(head + taken, std::memory_order_release);
+        }
+        return taken;
+    }
+
     // ---- any thread ----
 
     [[nodiscard]] std::size_t capacity() const noexcept { return producer_.mask + 1; }

@@ -26,7 +26,9 @@ planckd [options]
 | `--retain-reports N` | 1024 | Hold each client's latest N reports in memory, so that one that lost its connection can ask for those it missed. A power of two. 0 holds none. |
 | `--retain-sessions N` | 256 | How many clients can have reports held: the first N to be sent one. 48 bytes for each held report, so 12 MB with the defaults. |
 | `--journal DIRECTORY` | off | Record every command, and rebuild from it at startup |
-| `--journal-sync MS` | 10 | Longest a command may wait to reach the disk. 0 syncs after every write. |
+| `--journal-sync MS` | 10, or 0 with `--durable` | Longest a command may wait to reach the disk. 0 syncs after every write. |
+| `--durable` | off | Tell nobody what a command did until it is on disk: no report to a client, nothing on the feed. Needs `--journal`, and makes `--journal-sync` default to 0. Every answer then waits for one sync. |
+| `--on-journal-failure stop\|continue` | stop | What a venue does when it can no longer write its journal. `stop` shuts it down. `continue` carries on unrecorded. Not allowed with `--durable`. |
 | `--cpus LIST` | none | Pin threads, for example `2-5` or `2,4,6,8` |
 | `--idle spin\|yield\|sleep` | spin with `--cpus`, else sleep | What an idle thread does |
 | `--huge off\|try\|require` | try | 2 MiB pages |
@@ -49,6 +51,8 @@ clients: one heard nothing from for 5000 ms is disconnected
 clients: the last 1024 reports of each are held for it to ask for again, for the first 256 clients (epoch 1795800218734426517)
 retransmit requests on 0.0.0.0:30000
 journal in /var/planck, synced within 10 ms
+durable: no. A command is answered before it is on disk (--durable)
+if the journal fails the venue stops
 shard 0 replayed 18234 commands
 shard 1 replayed 17790 commands
 ready
@@ -204,10 +208,13 @@ stats gateway sessions connections logins messages rejected busy reports
               unsent protocol_errors slow_consumers bad_credentials
               session_closes heartbeats idle_timeouts login_timeouts
               recovered recoveries recovery_gaps duplicate_orders
+              durable_waits
 stats feed    messages datagrams heartbeats send_failures retransmit_requests
               retransmitted refused
 stats latency reports p50_ns p99_ns p999_ns max_ns
 stats journal records bytes syncs discarded failed
+stats durable records p50_ns p99_ns p999_ns max_ns sync_p50_ns sync_p99_ns
+              sync_max_ns
 ```
 
 What to watch:
@@ -222,6 +229,7 @@ What to watch:
 | `gateway recovered` | Held reports sent to clients that asked for them at login. `recoveries` counts the logins that were owed any. |
 | `gateway recovery_gaps` | Logins that asked for reports the venue no longer held. Each is a client that has lost part of its history. If this climbs, raise `--retain-reports`. |
 | `gateway duplicate_orders` | Orders ignored because their client order id was not above the client's last. A few after a network blip is the mechanism working. A steady stream is a client that numbers its orders wrongly, and none of its orders are reaching the book. |
+| `gateway durable_waits` | With `--durable`: passes in which reports were ready and could not be sent yet because their commands were not on disk. It climbs steadily under load, which is the option doing its work. Always 0 without it. |
 | `gateway idle_timeouts` | Connections ended because nothing was heard on them. Each is a client whose line or program died, or one that does not send heartbeats. A burst of them at once points at the network, or at a timeout set too short. |
 | `gateway login_timeouts` | Connections that kept talking but never logged in. |
 | `gateway session_closes` | Times a shard was told that a client had gone: the number of shards for each logged-in connection that ended. |
@@ -232,6 +240,8 @@ What to watch:
 | `feed refused` | Retransmit requests for data older than the history. Those subscribers are lost (W-10). |
 | `journal failed` | **The journal has stopped. See below.** |
 | `journal discarded` | A torn tail was cut off at startup. Normal after a crash. |
+| `durable p50_ns` and the rest | How long records waited to be safe on disk: from the recorder taking a record to the end of the sync that covered it. `records` is how many have been synced. At the default `--journal-sync 10` expect about half the interval at the median and all of it at the top. This is the window a power cut can lose (W-70). |
+| `durable sync_p50_ns` and the rest | How long one sync took. This is the disk. If `sync_max_ns` is far above `sync_p99_ns` the disk stalls now and then, and with `--journal-sync 0` every command waiting at that moment stalls with it. |
 
 `stats latency` is request-off-the-socket to report-ready-to-send, inside
 the process. It leaves out the kernel on both sides (W-66). Use
@@ -260,7 +270,8 @@ of what the venue did. It does not carry resting orders over: nothing does.
 |-------|------|
 | Clean stop | Nothing |
 | Process killed or crashed | Nothing. The kernel has the data. |
-| Power cut or kernel crash | Up to `--journal-sync` milliseconds of commands that clients were already told about (W-70) |
+| Power cut or kernel crash, without `--durable` | Up to `--journal-sync` milliseconds of commands that clients were already told about (W-70) |
+| Power cut or kernel crash, with `--durable` | Nothing anyone was told. Commands that were matched and not yet on disk are gone, and nobody had heard of them. |
 
 **The venue will refuse to start** when:
 
@@ -271,9 +282,34 @@ of what the venue did. It does not carry resting orders over: nothing does.
 | `Protocol` while rebuilding a shard | A bad record with good ones after it (S-13) | Inspect with `planck-replay`. Decide by hand. There is no repair tool. |
 
 **If the journal fails while running** (disk full or failing), `planckd`
-prints `THE JOURNAL HAS FAILED` to stderr and keeps matching (W-71, D-13).
-From that moment a restart loses everything after the failure. Stop the
-venue.
+prints `THE JOURNAL HAS FAILED` to stderr, shuts down and exits with
+status 1 (S-37). It notices within a tenth of a second or so. Clients see
+their connections close. Fix the disk and start it again: it rebuilds from
+what the journal holds, dropping a half-written record at the end if there
+is one, and cancels every resting order as at any start. With `--durable`
+nothing a client was told is missing from that. Without it, the answers
+given in the last moments before the stop may be (W-70).
+
+`--on-journal-failure continue` brings back the old behaviour: the venue
+prints the same line and keeps matching, and a restart loses everything
+after the failure. It exists for a venue that would sooner trade
+unrecorded than not trade.
+
+**Choosing `--durable`.** Without it a client's answer and the feed can run
+ahead of the disk by up to `--journal-sync` milliseconds, and a power cut
+in that window leaves clients believing in trades the rebuilt venue never
+made. With it, the gateway and the publisher hold everything a command
+caused until the recorder says that command is on disk. Matching does not
+wait: the order is matched at once, and only the telling is held. The cost
+is one sync on every answer, shared among whatever arrived during the
+sync before. `stats durable` shows it for your disk, and `stats latency`
+includes it. Two things to know:
+
+- A disk that stalls now stalls answers, and if it stalls for long the
+  shards fill up behind it and matching stops too (W-104).
+- Rejects the gateway makes itself (unknown symbol, malformed, not logged
+  in) and everything about logging in are not held. No shard did anything,
+  so there is nothing to make durable.
 
 **Starting a new day:** stop the venue, move the journal directory away,
 start again. There is no rotation.

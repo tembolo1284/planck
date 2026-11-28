@@ -165,6 +165,27 @@ public:
     // The journal recorder is the only consumer on journal().
     [[nodiscard]] JournalRing& journal() noexcept { return journal_; }
     [[nodiscard]] bool journaling() const noexcept { return journaling_; }
+
+    // ---- the commit boundary: written by whoever records the journal ----
+
+    // The sequence of the last command known to be safe on disk. Reports
+    // and market events carry the sequence of the command that caused them
+    // (see durable_by), so a consumer can hold each one back until this
+    // has reached it. Zero until a recorder says otherwise.
+    [[nodiscard]] std::uint64_t durable() const noexcept {
+        return durable_.load(std::memory_order_acquire);
+    }
+    // Any thread, but only one: the recorder. Never goes back.
+    void note_durable(std::uint64_t sequence) noexcept {
+        PLANCK_EXPECT(sequence >= durable_.load(std::memory_order_relaxed));
+        durable_.store(sequence, std::memory_order_release);
+    }
+    // The journal can no longer be written. What the shard does from then
+    // on is recorded nowhere, and durable() will not move again.
+    [[nodiscard]] bool journal_failed() const noexcept {
+        return journal_failed_.load(std::memory_order_acquire);
+    }
+    void note_journal_failed() noexcept { journal_failed_.store(true, std::memory_order_release); }
     [[nodiscard]] bool cancels_on_disconnect() const noexcept { return owner_links_ != nullptr; }
     // How many commands this shard has handled, replayed ones included. The
     // next JournalEntry will carry this plus one.
@@ -296,6 +317,10 @@ private:
     std::uint64_t last_timestamp_ns_ = 0;
     std::uint64_t sequence_ = 0;
     bool journaling_ = false;
+    // Written by the recorder's thread and read by the gateway's and the
+    // publisher's: a line of their own, away from what the shard writes.
+    alignas(core::kCacheLine) std::atomic<std::uint64_t> durable_{0};
+    std::atomic<bool> journal_failed_{false};
     // True while try_replay() is handling a command.
     bool replaying_ = false;
     // A close in progress: the next order to cancel, the session whose list

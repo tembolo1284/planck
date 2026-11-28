@@ -73,7 +73,14 @@ constexpr char kUsage[] =
     "  --retain-sessions N        how many clients can have reports held: the first\n"
     "                             N to be sent one. 48 bytes for each report. (256)\n"
     "  --journal-sync MS          longest a command may wait to reach the disk. 0 forces\n"
-    "                             the disk after every write  (10)\n"
+    "                             the disk after every write  (10, or 0 with --durable)\n"
+    "  --durable                  tell nobody what a command did until it is on disk:\n"
+    "                             no report to a client, nothing on the feed. Needs\n"
+    "                             --journal. Every answer then waits for the disk.\n"
+    "  --on-journal-failure stop|continue\n"
+    "                             stop: a venue that can no longer record what it\n"
+    "                             does shuts down. continue: it carries on unrecorded,\n"
+    "                             and a restart loses everything since   (stop)\n"
     "  --cpus LIST                pin threads, e.g. 2-5. Shards take the first CPUs,\n"
     "                             then the gateway, the publisher and the journal.\n"
     "  --idle spin|yield|sleep    what an idle thread does    (spin with --cpus, else sleep)\n"
@@ -104,7 +111,10 @@ struct Options {
     bool pin = false;
     // Empty means no journal.
     std::string_view journal{};
-    std::uint32_t journal_sync_ms = 10;
+    static constexpr std::uint32_t kNotGiven = 0xFFFF'FFFF;
+    std::uint32_t journal_sync_ms = kNotGiven;
+    bool durable = false;
+    bool stop_on_journal_failure = true;
     std::uint32_t heartbeat_ms = 1000;
     std::uint32_t idle_timeout_ms = 5000;
     std::uint32_t retain_reports = 1024;
@@ -176,7 +186,7 @@ struct GatewayRuntime {
     Counter sessions, connections, logins, messages_in, rejected, busy, reports_out,
         reports_unsent, protocol_errors, slow_consumers, bad_credentials, session_closes,
         heartbeats_out, idle_timeouts, login_timeouts, reports_recovered, recoveries,
-        recovery_gaps, duplicate_orders;
+        recovery_gaps, duplicate_orders, durable_waits;
 
     // Time from a request coming off the socket to its report being picked
     // up to send, in counter ticks. Only the gateway thread touches it.
@@ -216,6 +226,7 @@ struct GatewayRuntime {
         recoveries.set(s.recoveries);
         recovery_gaps.set(s.recovery_gaps);
         duplicate_orders.set(s.duplicate_orders);
+        durable_waits.set(s.durable_waits);
         protocol_errors.set(s.protocol_errors);
         slow_consumers.set(s.slow_consumers);
         bad_credentials.set(s.bad_credentials);
@@ -416,6 +427,7 @@ void gateway_main(Venue& venue, const Options& options) noexcept {
     config.credentials = options.restricted() ? &venue.credentials : nullptr;
     config.heartbeat_interval_ms = options.heartbeat_ms;
     config.idle_timeout_ms = options.idle_timeout_ms;
+    config.hold_until_durable = options.durable;
     config.retain_reports = options.retain_reports;
     config.retain_sessions = options.retain_sessions;
     // Every shard has finished with its journal by now. An order id is used
@@ -457,6 +469,7 @@ void publisher_main(Venue& venue, const Options& options) noexcept {
     config.destinations =
         std::span<const net::Endpoint>{venue.destinations.data(), options.shards};
     config.retransmit_listen = options.retransmit;
+    config.hold_until_durable = options.durable;
     config.pin = options.pin;
     config.cpu = options.cpus[options.shards + 1];
     Status status = runtime.publisher.init(config);
@@ -542,7 +555,7 @@ void print_stats(const Venue& venue, std::uint32_t shards) noexcept {
                 "rejected=%llu busy=%llu reports=%llu unsent=%llu protocol_errors=%llu "
                 "slow_consumers=%llu bad_credentials=%llu session_closes=%llu heartbeats=%llu "
                 "idle_timeouts=%llu login_timeouts=%llu recovered=%llu recoveries=%llu "
-                "recovery_gaps=%llu duplicate_orders=%llu\n",
+                "recovery_gaps=%llu duplicate_orders=%llu durable_waits=%llu\n",
                 static_cast<unsigned long long>(g.sessions.get()),
                 static_cast<unsigned long long>(g.connections.get()),
                 static_cast<unsigned long long>(g.logins.get()),
@@ -561,7 +574,8 @@ void print_stats(const Venue& venue, std::uint32_t shards) noexcept {
                 static_cast<unsigned long long>(g.reports_recovered.get()),
                 static_cast<unsigned long long>(g.recoveries.get()),
                 static_cast<unsigned long long>(g.recovery_gaps.get()),
-                static_cast<unsigned long long>(g.duplicate_orders.get()));
+                static_cast<unsigned long long>(g.duplicate_orders.get()),
+                static_cast<unsigned long long>(g.durable_waits.get()));
     std::printf("stats feed messages=%llu datagrams=%llu heartbeats=%llu send_failures=%llu "
                 "retransmit_requests=%llu retransmitted=%llu refused=%llu\n",
                 static_cast<unsigned long long>(p.messages.get()),
@@ -606,6 +620,15 @@ void print_stats(const Venue& venue, std::uint32_t shards) noexcept {
     std::string_view huge = "try";
     std::string_view idle;
     std::string_view cpus;
+    std::string_view on_failure = "stop";
+    if (!args.text("--on-journal-failure", on_failure)) {
+        return false;
+    }
+    if (on_failure != "stop" && on_failure != "continue") {
+        std::fprintf(stderr, "planckd: --on-journal-failure is stop or continue\n");
+        return false;
+    }
+    options.stop_on_journal_failure = (on_failure == "stop");
     if (!args.text("--huge", huge) || !args.text("--idle", idle) || !args.text("--cpus", cpus) ||
         !args.text("--journal", options.journal) || !args.text("--clients", options.clients) ||
         !args.number<std::uint32_t>("--journal-sync", options.journal_sync_ms, 0, 60'000) ||
@@ -625,6 +648,20 @@ void print_stats(const Venue& venue, std::uint32_t shards) noexcept {
     }
     if (options.retain_reports == 0) {
         options.retain_sessions = 0;
+    }
+    if (options.durable && !options.journaling()) {
+        std::fprintf(stderr, "planckd: --durable needs --journal: there is no disk to wait for\n");
+        return false;
+    }
+    if (options.durable && !options.stop_on_journal_failure) {
+        std::fprintf(stderr, "planckd: --durable with --on-journal-failure continue would leave "
+                             "a venue that answers nobody: choose one\n");
+        return false;
+    }
+    // With --durable every answer waits for a sync, so sync as fast as the
+    // disk allows unless told otherwise.
+    if (options.journal_sync_ms == Options::kNotGiven) {
+        options.journal_sync_ms = options.durable ? 0 : 10;
     }
     if (options.idle_timeout_ms != 0 &&
         (options.heartbeat_ms == 0 || options.idle_timeout_ms <= options.heartbeat_ms)) {
@@ -686,6 +723,7 @@ void print_stats(const Venue& venue, std::uint32_t shards) noexcept {
 
 [[nodiscard]] bool parse_options(apps::Args& args, Options& options) noexcept {
     options.lock_memory = args.flag("--lock-memory");
+    options.durable = args.flag("--durable");
     const bool parsed =
         args.endpoint("--listen", options.listen) && args.endpoint("--feed", options.feed) &&
         args.endpoint("--retransmit", options.retransmit) &&
@@ -867,6 +905,12 @@ void print_banner(const Venue& venue, const Options& options) noexcept {
         std::printf("journal in %.*s, synced within %u ms\n",
                     static_cast<int>(options.journal.size()), options.journal.data(),
                     options.journal_sync_ms);
+        std::printf(options.durable
+                        ? "durable: nobody is told what a command did until it is on disk\n"
+                        : "durable: no. A command is answered before it is on disk (--durable)\n");
+        std::printf(options.stop_on_journal_failure
+                        ? "if the journal fails the venue stops\n"
+                        : "if the journal fails the venue carries on unrecorded\n");
         for (std::uint32_t i = 0; i < options.shards; ++i) {
             const journal::ReplayResult& replayed = venue.shards[i].replayed;
             std::printf("shard %u replayed %llu commands%s\n", i,
@@ -935,9 +979,19 @@ int run(const Options& options) noexcept {
     const std::uint32_t ticks_per_report = options.stats_seconds * 10;
     std::uint32_t ticks = 0;
     bool journal_failure_reported = false;
+    bool stopped_by_failure = false;
     while (!stop.load(std::memory_order_relaxed)) {
         static_cast<void>(::nanosleep(&tick, nullptr));
         if (!journal_failure_reported && venue->journal.failed.get() != 0) {
+            if (options.stop_on_journal_failure) {
+                // A venue that cannot record what it does should not be
+                // doing it (D-13). A restart rebuilds it from what the
+                // journal does hold.
+                std::fprintf(stderr, "planckd: THE JOURNAL HAS FAILED. The venue is stopping. "
+                                     "Nothing after the last record on disk will survive.\n");
+                stopped_by_failure = true;
+                break;
+            }
             std::fprintf(stderr, "planckd: THE JOURNAL HAS FAILED. Matching continues, but nothing "
                                  "from here on is being recorded and a restart will lose it.\n");
             journal_failure_reported = true;
@@ -952,7 +1006,7 @@ int run(const Options& options) noexcept {
     std::printf("stopping\n");
     shut_down(*venue, options.shards);
     print_stats(*venue, options.shards);
-    return 0;
+    return stopped_by_failure ? 1 : 0;
 }
 
 }  // namespace
