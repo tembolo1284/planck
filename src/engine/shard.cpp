@@ -544,7 +544,17 @@ void Shard::emit_accepted(core::OrderId id) noexcept {
 template <wire::Message T>
 void Shard::report(core::SessionId session, const T& message) noexcept {
     if (replaying_) [[unlikely]] {
-        return;  // the session this was for ended with the last run
+        // The connection this was for ended with the last run. It goes on
+        // no ring. Someone may be keeping it for when the client is back.
+        if (replay_sink_ != nullptr) {
+            Report kept;
+            kept.session = session;
+            kept.length = sizeof(T);
+            kept.commit = static_cast<std::uint32_t>(sequence_);
+            std::memcpy(kept.bytes.data(), static_cast<const void*>(&message), sizeof(T));
+            replay_sink_(replay_context_, kept, active_.now_ns);
+        }
+        return;
     }
     if (report_count_ == kStageCapacity) [[unlikely]] {
         flush_reports_blocking();

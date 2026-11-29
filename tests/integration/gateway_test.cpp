@@ -141,6 +141,12 @@ TEST(GatewayConfigTest, RejectsBadConfigurations) {
         return status;
     };
     EXPECT_EQ(init_with([](GatewayConfig& c) { c.shards = {}; }), Status::InvalidArgument);
+    const engine::ReplayedReports replayed;
+    const engine::ReplayedReports* const too_many[] = {&replayed, &replayed};
+    const engine::ReplayedReports* const missing[] = {nullptr};
+    EXPECT_EQ(init_with([&](GatewayConfig& c) { c.replayed = too_many; }), Status::InvalidArgument)
+        << "one for every shard, or none";
+    EXPECT_EQ(init_with([&](GatewayConfig& c) { c.replayed = missing; }), Status::InvalidArgument);
     EXPECT_EQ(init_with([](GatewayConfig& c) { c.max_sessions = 0; }), Status::InvalidArgument);
     EXPECT_EQ(init_with([](GatewayConfig& c) { c.tx_buffer_bytes = 8; }), Status::InvalidArgument);
     const auto timers = [&](std::uint32_t heartbeat, std::uint32_t timeout) {
@@ -1243,6 +1249,155 @@ TEST_F(GatewayRecovery, AClientLearnsThatItsOrdersWereCancelledWhenItLeft) {
     const auto canceled = maker->expect<wire::Canceled>();
     EXPECT_EQ(canceled.order_id, resting.order_id);
     EXPECT_EQ(canceled.reason, wire::CancelReason::Disconnected);
+}
+
+// ---- after a restart: what the journal says each client was told ----
+
+class GatewayRebuilt : public GatewayRecovery {
+protected:
+    void SetUp() override {}
+
+    // A report that can be told from every other.
+    static engine::Report told(std::uint16_t session, std::uint64_t mark) {
+        wire::OrderAccepted message{};
+        message.client_order_id = mark;
+        engine::Report report;
+        report.session = core::SessionId{session};
+        report.length = sizeof(message);
+        std::memcpy(report.bytes.data(), &message, sizeof(message));
+        return report;
+    }
+
+    void start_rebuilt(GatewayConfig config) {
+        replayed_ = {&first_, &second_};
+        config.replayed = replayed_;
+        start(config);
+    }
+
+    // What the two shards replayed.
+    engine::ReplayedReports first_;
+    engine::ReplayedReports second_;
+    std::array<const engine::ReplayedReports*, 2> replayed_{};
+};
+
+TEST_F(GatewayRebuilt, AClientIsSentWhatItWasToldBeforeTheRestart) {
+    ASSERT_EQ(first_.init(64, 8), Status::Ok);
+    ASSERT_EQ(second_.init(64, 8), Status::Ok);
+    // Client 1 traded on both shards. Each shard has its own half, in its
+    // own order. The times put the halves together.
+    first_.add(told(1, 10), 1000);
+    second_.add(told(1, 20), 2000);
+    first_.add(told(1, 30), 3000);
+    first_.add(told(2, 99), 3500);
+    second_.add(told(1, 40), 4000);
+    second_.add(told(1, 50), 4000);
+    start_rebuilt(holding());
+    EXPECT_EQ(gateway_->stats().reports_rebuilt, 6U);
+    EXPECT_EQ(gateway_->stats().reports_unsent, 0U) << "nobody was owed these by this run";
+
+    // It comes back with the numbers of the run before, which mean nothing
+    // now, and is sent everything held, from 1.
+    const auto alice = client();
+    const wire::LoginAccepted accepted = alice->resume(1, kEpoch - 1, 40);
+    EXPECT_EQ(accepted.epoch, kEpoch);
+    EXPECT_EQ(accepted.next_report, 1U);
+    EXPECT_EQ(accepted.live_from, 6U);
+    for (const std::uint64_t mark : {10U, 20U, 30U, 40U, 50U}) {
+        EXPECT_EQ(alice->expect<wire::OrderAccepted>().client_order_id, mark);
+    }
+    EXPECT_EQ(gateway_->stats().reports_recovered, 5U);
+
+    // And what happens now is numbered after them.
+    alice->send(limit(3, core::Side::Buy, 950, 1, 1));
+    static_cast<void>(alice->expect<wire::OrderAccepted>());
+    EXPECT_EQ(alice->next_report(), 7U);
+
+    const auto bob = client();
+    EXPECT_EQ(bob->resume(2, kEpoch - 1, 1).live_from, 2U);
+    EXPECT_EQ(bob->expect<wire::OrderAccepted>().client_order_id, 99U);
+}
+
+TEST_F(GatewayRebuilt, TwoShardsThatSpokeAtTheSameInstantAreAlwaysPutTheSameWay) {
+    ASSERT_EQ(first_.init(64, 8), Status::Ok);
+    ASSERT_EQ(second_.init(64, 8), Status::Ok);
+    second_.add(told(1, 2), 5000);
+    second_.add(told(1, 4), 5000);
+    first_.add(told(1, 1), 5000);
+    first_.add(told(1, 3), 5000);
+    start_rebuilt(holding());
+    const auto alice = client();
+    static_cast<void>(alice->resume(1, kEpoch - 1, 1));
+    // The lower shard first. Within a shard, as it said them.
+    for (const std::uint64_t mark : {1U, 3U, 2U, 4U}) {
+        EXPECT_EQ(alice->expect<wire::OrderAccepted>().client_order_id, mark);
+    }
+}
+
+TEST_F(GatewayRebuilt, OnlyAsManyAsAreHeldForAnyoneAreRebuilt) {
+    ASSERT_EQ(first_.init(64, 8), Status::Ok);
+    ASSERT_EQ(second_.init(64, 8), Status::Ok);
+    for (std::uint64_t i = 1; i <= 10; ++i) {
+        ((i % 2 == 0) ? first_ : second_).add(told(1, i), 100 * i);
+    }
+    start_rebuilt(holding(4, 4));
+    EXPECT_EQ(gateway_->stats().reports_rebuilt, 4U);
+    const auto alice = client();
+    const wire::LoginAccepted accepted = alice->resume(1, kEpoch - 1, 1);
+    EXPECT_EQ(accepted.next_report, 1U);
+    EXPECT_EQ(accepted.live_from, 5U);
+    for (const std::uint64_t mark : {7U, 8U, 9U, 10U}) {
+        EXPECT_EQ(alice->expect<wire::OrderAccepted>().client_order_id, mark) << "the latest four";
+    }
+}
+
+TEST_F(GatewayRebuilt, AClientThatAsksForNothingFromBeforeIsSentNothing) {
+    ASSERT_EQ(first_.init(64, 8), Status::Ok);
+    ASSERT_EQ(second_.init(64, 8), Status::Ok);
+    first_.add(told(1, 10), 1000);
+    start_rebuilt(holding());
+    const auto alice = client();
+    const wire::LoginAccepted accepted = alice->resume(1, 0, 0);
+    EXPECT_EQ(accepted.next_report, 2U);
+    EXPECT_EQ(accepted.live_from, 2U);
+    EXPECT_TRUE(alice->quiet());
+}
+
+TEST_F(GatewayRebuilt, OnlySoManyClientsHaveTheirsRebuilt) {
+    ASSERT_EQ(first_.init(64, 8), Status::Ok);
+    ASSERT_EQ(second_.init(64, 8), Status::Ok);
+    second_.add(told(5, 50), 1000);
+    first_.add(told(3, 30), 2000);
+    first_.add(told(4, 40), 3000);
+    start_rebuilt(holding(kHeld, 2));
+    EXPECT_EQ(gateway_->stats().reports_rebuilt, 2U);
+    // Room goes to the lowest ids, whoever spoke first: every restart must
+    // choose the same ones.
+    const auto third = client();
+    EXPECT_EQ(third->resume(3, kEpoch - 1, 1).live_from, 2U);
+    EXPECT_EQ(third->expect<wire::OrderAccepted>().client_order_id, 30U);
+    const auto fifth = client();
+    const wire::LoginAccepted accepted = fifth->resume(5, kEpoch - 1, 1);
+    EXPECT_EQ(accepted.live_from, 1U) << "nothing was held for it, and nothing was numbered";
+    EXPECT_TRUE(fifth->quiet());
+}
+
+TEST_F(GatewayRebuilt, WithNothingHeldNothingIsRebuilt) {
+    ASSERT_EQ(first_.init(64, 8), Status::Ok);
+    ASSERT_EQ(second_.init(64, 8), Status::Ok);
+    first_.add(told(1, 10), 1000);
+    start_rebuilt(GatewayConfig{});
+    EXPECT_EQ(gateway_->stats().reports_rebuilt, 0U);
+    const auto alice = client();
+    EXPECT_EQ(alice->resume(1, 0, 1).live_from, 1U);
+    EXPECT_TRUE(alice->quiet());
+}
+
+TEST_F(GatewayRebuilt, ShardsThatReplayedNothingChangeNothing) {
+    // Never set up: a venue with no journal, or one starting for the first time.
+    start_rebuilt(holding());
+    EXPECT_EQ(gateway_->stats().reports_rebuilt, 0U);
+    const auto alice = client();
+    EXPECT_EQ(alice->resume(1, 0, 1).live_from, 1U);
 }
 
 TEST_F(GatewayTest, WithNothingHeldWhatWasMissedIsGone) {

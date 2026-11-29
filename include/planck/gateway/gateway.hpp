@@ -10,6 +10,7 @@
 #include "planck/core/config.hpp"
 #include "planck/core/status.hpp"
 #include "planck/core/types.hpp"
+#include "planck/engine/replayed_reports.hpp"
 #include "planck/engine/shard.hpp"
 #include "planck/gateway/credentials.hpp"
 #include "planck/mem/arena.hpp"
@@ -76,6 +77,12 @@ struct GatewayConfig {
     // rebuilt itself from a journal passes what it found there, so that an
     // order sent again after the restart is still known for a repeat.
     std::span<const std::uint64_t> last_order_ids{};
+    // What each shard told its sessions before the venue last stopped, as
+    // caught while it replayed its journal: empty, or one per shard. The
+    // gateway holds the latest retain_reports of each session, in the
+    // order they first happened as nearly as that can be known, numbered
+    // from 1, for the clients to ask for (S-41). Read once, at init().
+    std::span<const engine::ReplayedReports* const> replayed{};
 
     // Tell no client anything a shard did until the command that caused it
     // is safe on disk: hold each report until Shard::durable() has reached
@@ -133,6 +140,9 @@ struct GatewayStats {
     std::uint64_t reports_unsent = 0;
     // Held reports sent to a client that asked for them when it logged in.
     std::uint64_t reports_recovered = 0;
+    // Reports from before a restart, held again at init() for their
+    // clients to ask for.
+    std::uint64_t reports_rebuilt = 0;
     // Logins that were owed held reports, and logins that asked for reports
     // no longer held.
     std::uint64_t recoveries = 0;
@@ -287,6 +297,9 @@ private:
     // The lowest number still held for a session. If nothing is, the number
     // its next report will have.
     [[nodiscard]] std::uint64_t oldest_held(core::SessionId session) const noexcept;
+    // Hold again what the shards replayed for each session. See
+    // GatewayConfig::replayed.
+    void rebuild(std::span<const engine::ReplayedReports* const> replayed) noexcept;
     // Send held reports to the connections that are behind, as far as each
     // has room for.
     std::size_t send_held() noexcept;

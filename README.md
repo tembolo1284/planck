@@ -22,7 +22,7 @@ on real hardware yet, and several product decisions are still open. Read
 | Compilers | GCC 13 or later, Clang 18 or later |
 | Platform | Linux on x86-64. AArch64 paths exist and are untested. |
 | Build | CMake 3.25 or later with Ninja, driven by `./build.sh` |
-| Tests | 437, in ten build configurations |
+| Tests | 452, in ten build configurations |
 | Size | about 7,700 lines of library, 7,900 of tests |
 
 ## Quick start
@@ -133,6 +133,9 @@ What the venue does today:
 - **A subscriber knows when its books are wrong.** `feed::Receiver` says
   it is stale, delivers nothing until the recovery service has made it
   whole, and never skips a gap it could have filled (S-40).
+- **Tells a client what happened to it, even across a crash.** After a
+  restart the venue holds again what it had told each client, rebuilt
+  from the journal (S-41).
 - **Stops if it cannot record.** A venue whose journal fails shuts down
   instead of trading on unrecorded (S-37).
 - **Publishes market data** over UDP with gap recovery by retransmission.
@@ -149,7 +152,7 @@ read first, is [weaknesses.md](docs/weaknesses.md):
   W-70). What that costs on a real disk is not measured yet.
 - **The retransmit port answers addresses nobody has proved.** It is
   rationed, so it is a small reflector and not an unlimited one (W-116).
-- **Reports held for a client do not survive a restart,** and only the
-  last 1024 for each client are held at all (W-98, W-99).
+- **Only the last 1024 reports are held for a client,** in memory, and
+  after a restart they come back under new numbers (W-99, W-119).
 - **The login token is sent in the clear.** Order entry must run over a
   private link (S-23, W-08).

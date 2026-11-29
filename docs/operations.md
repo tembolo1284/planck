@@ -156,9 +156,12 @@ must follow. What an operator needs to know:
   it. Later ones get none: they trade as usual, but a report they miss is
   gone (W-99). With a clients file, set `--retain-sessions` to at least the
   number of clients in it.
-- **It does not survive a restart.** The epoch in the startup banner names
-  this run. After a restart clients see a new one and their numbers start
-  again (W-98).
+- **Across a restart it is rebuilt, with `--journal`.** The epoch in the
+  startup banner names this run. After a restart clients see a new one
+  and their numbers start again, but the venue holds again the latest
+  reports it had made for each of them, as the journal has them (S-41).
+  The banner says how many: `clients: N reports from before this start
+  are held again`. Without `--journal` nothing is.
 - **A client that never comes back costs nothing more.** Its block is
   overwritten in place.
 - **`planck-client`** prints `left at --epoch E --next-report N` when it
@@ -209,7 +212,7 @@ stats engine  commands accepted rejected trades cancels disconnect_cancels
 stats gateway sessions connections logins messages rejected busy reports
               unsent protocol_errors slow_consumers bad_credentials
               session_closes heartbeats idle_timeouts login_timeouts
-              recovered recoveries recovery_gaps duplicate_orders
+              rebuilt recovered recoveries recovery_gaps duplicate_orders
               durable_waits
 stats feed    messages datagrams heartbeats send_failures retransmit_requests
               retransmitted refused limited
@@ -231,6 +234,7 @@ What to watch:
 | `engine disconnect_cancels` | Orders cancelled because their client's connection ended, or the venue started. Not included in `cancels`. |
 | `engine commands` | Counts sessions closing as well as orders and cancels. One per shard for each client that leaves, and one per shard at each start. |
 | `gateway unsent` | Reports for clients that had no connection at the time. Each order cancelled by a disconnect adds one. They are held for the client to ask for, if it is one of the clients with room. |
+| `gateway rebuilt` | Reports from before this start that the venue holds again for their clients, made from the journal. Set once, at startup. Zero on a first start, without `--journal`, or with `--retain-reports 0`. |
 | `gateway recovered` | Held reports sent to clients that asked for them at login. `recoveries` counts the logins that were owed any. |
 | `gateway recovery_gaps` | Logins that asked for reports the venue no longer held. Each is a client that has lost part of its history. If this climbs, raise `--retain-reports`. |
 | `gateway duplicate_orders` | Orders ignored because their client order id was not above the client's last. A few after a network blip is the mechanism working. A steady stream is a client that numbers its orders wrongly, and none of its orders are reaching the book. |
@@ -329,11 +333,13 @@ start again. There is no rotation.
 **Sessions:** after a restart, clients must log in again. Each is the same
 session as before, because a session id is a client id, and each finds
 that nothing of its rests any more. The venue has a new epoch and its
-report numbers start again at 1. A client that asks is sent the `Canceled`
-for each order the restart took from it, but what filled before the venue
-went down is not reported again (W-98): `planck-replay --dump` on the
-journal shows it. Order ids are remembered: an order from before the
-restart that a client sends again is still ignored.
+report numbers start again at 1. A client that asks is sent what the
+venue told it before it went down, rebuilt from the journal and as far
+back as `--retain-reports` goes, and then the `Canceled` for each order
+the restart took from it. Some of that it will have seen before, under
+other numbers: it must tell by order id and match id (W-119). Order ids
+are remembered: an order from before the restart that a client sends
+again is still ignored.
 
 ## The other programs
 
@@ -441,5 +447,5 @@ See [benchmarks.md](benchmarks.md).
 
 Before putting this in front of anyone, read the Gateway, Feed, Journal and
 Programs sections of [weaknesses.md](weaknesses.md). In short: a login
-token sent in the clear, report recovery that does not reach back past a restart, a retransmit port that is rationed and still answers unproven addresses, asynchronous
+token sent in the clear, a retransmit port that is rationed and still answers unproven addresses, asynchronous
 durability, no clean shutdown for clients, and no monitoring beyond stdout.

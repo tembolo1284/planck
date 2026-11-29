@@ -415,6 +415,28 @@ is one class.
   hold for a connection that has stopped reading.
 - It is not on anyone's hot path. It is never pinned and never spins.
 
+### What a client was told, across a restart (S-41)
+
+A shard that replays its journal makes every report it made the first
+time and puts none of them on its ring, because the connections they were
+for are gone. With `Shard::replay_reports_to()` it hands each one, and the
+time of the command that caused it, to whoever asked. `planckd` asks with
+an `engine::ReplayedReports` per shard, which keeps the latest
+`--retain-reports` of each session.
+
+When the gateway starts it takes all of them (`GatewayConfig::replayed`).
+For each session it merges what the shards kept, by time, the lower shard
+first where two times are equal, and holds the latest `--retain-reports`
+of the result exactly as it holds reports that nobody was connected to
+hear: numbered from 1, for the client to ask for at login. The shards'
+copies are then let go. Nothing new is written to disk and there is no
+second record to disagree with the journal.
+
+What this does not do is bring back the numbers a client had. Those came
+from the order in which the gateway happened to read the shards' rings,
+which nothing recorded. So the run has a new epoch, as before, and a
+client reconciles by order id and match id.
+
 ### journal (`include/planck/journal/`)
 
 The journal records **commands, not effects** (S-12). Matching is
@@ -518,11 +540,11 @@ A few open decisions would reach across modules if taken. Know about them
 before designing on top of the current shape.
 
 - **Keeping orders through a disconnect (D-18)** has what it needed: a
-  returning client can now learn what happened to its orders. It would
-  still need held reports to survive a restart (W-98).
-- **Held reports that survive a restart (W-98)** need the order in which
+  returning client can now learn what happened to its orders, across a
+  restart as well (S-41).
+- **Report numbers that survive a restart** would need the order in which
   the gateway interleaved the shards' reports to be recorded somewhere.
-  That is the commit boundary of step 4, not a change to the gateway alone.
+  S-41 does without: it rebuilds the reports and gives them new numbers.
 - **A limit on resting orders per session (D-19)** is a check where an
   order comes to rest, and a counter beside each session's list.
 - **Group commit (D-12)** means holding reports until the sync that covers

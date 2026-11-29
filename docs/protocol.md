@@ -147,12 +147,36 @@ the only signal, so compare the two. A client that is connected and falls
 further behind than what is held is disconnected as too slow.
 
 **The epoch** names one run of the venue. Report numbers start again at 1
-when the venue restarts, and nothing held survives (W-98). A client whose
-`epoch` is not the venue's is told so by the `epoch` in the answer, and is
-sent everything the new run holds for it: at least the `Canceled` for each
-order the restart took off the book (S-28). It should take the restart as
-having cancelled everything it had resting, and reconcile fills from
-before it by order id and match id, or from the journal.
+when the venue restarts. A client whose `epoch` is not the venue's is told
+so by the `epoch` in the answer, and is sent everything the new run holds
+for it.
+
+**After a restart, what is held is the venue's record of you** (S-41). A
+venue with a journal rebuilds, from the journal, the last
+`--retain-reports` reports it had made for each client before it stopped,
+and holds them again under new numbers, from 1. After them come the
+`Canceled` for each order the restart took off the book (S-28). So a
+client that logs in with its old `epoch` and any `next_report` but 0 is
+sent, in order:
+
+1. what it was told before the venue stopped, whether or not it heard it
+   then, as far back as the venue holds;
+2. the cancels the restart caused;
+3. from `live_from` on, what happens now.
+
+**You will have seen some of these before.** The numbers are new, so they
+cannot tell you which. Tell by what a report is about: an `OrderAccepted`
+by its `client_order_id`, an `Executed` by its `match_id` and `order_id`,
+a `Canceled` or `OrderRejected` by its order. Apply what you have not
+seen and drop what you have.
+
+Three limits. Reports the gateway made by itself, with no shard involved
+(an unknown symbol, a malformed message, `Busy`), are in no journal and
+are not rebuilt (W-120). A client that used several shards gets its
+reports in the order of the times they carry, which is close to the order
+it first got them in and need not be the same (W-119). And a venue
+without `--journal` has nothing to rebuild from: there, a restart still
+means only the cancels.
 
 ### Sending an order again
 

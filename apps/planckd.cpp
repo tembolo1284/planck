@@ -161,6 +161,10 @@ struct ShardRuntime {
     // By session id, the highest client order id in this shard's journal.
     // Written by the shard's thread before recovery reaches Running.
     std::array<std::uint64_t, gateway::Gateway::kMaxSessionId + 1> order_ids{};
+    // What this shard told its clients before the venue last stopped, as
+    // its journal has it. Filled by the shard's thread before recovery
+    // reaches Running, read and then let go by the gateway's.
+    engine::ReplayedReports told;
     std::thread thread;
     Counter commands, accepted, rejected, trades, cancels, cancel_rejects, stalls, resting,
         disconnect_cancels;
@@ -187,7 +191,7 @@ struct GatewayRuntime {
     net::Endpoint endpoint{};
     Counter sessions, connections, logins, messages_in, rejected, busy, reports_out,
         reports_unsent, protocol_errors, slow_consumers, bad_credentials, session_closes,
-        heartbeats_out, idle_timeouts, login_timeouts, reports_recovered, recoveries,
+        heartbeats_out, idle_timeouts, login_timeouts, reports_rebuilt, reports_recovered, recoveries,
         recovery_gaps, duplicate_orders, durable_waits;
 
     // Time from a request coming off the socket to its report being picked
@@ -225,6 +229,7 @@ struct GatewayRuntime {
         reports_out.set(s.reports_out);
         reports_unsent.set(s.reports_unsent);
         reports_recovered.set(s.reports_recovered);
+        reports_rebuilt.set(s.reports_rebuilt);
         recoveries.set(s.recoveries);
         recovery_gaps.set(s.recovery_gaps);
         duplicate_orders.set(s.duplicate_orders);
@@ -404,6 +409,11 @@ void shard_main(Venue& venue, const Options& options, std::size_t index,
     if (options.journaling()) {
         journal::Path path;
         Status status = journal::shard_path(options.journal, runtime.shard.id(), path);
+        if (ok(status) && options.retain_reports != 0) {
+            // The clients these reports were for will be back and asking.
+            status = runtime.told.init(options.retain_reports, options.retain_sessions);
+            runtime.shard.replay_reports_to(&engine::ReplayedReports::take, &runtime.told);
+        }
         if (ok(status)) {
             status = journal::replay(path.c_str(), runtime.shard, venue.fingerprints[index],
                                      runtime.replayed,
@@ -412,6 +422,7 @@ void shard_main(Venue& venue, const Options& options, std::size_t index,
                                          journal::note_order_id(command, runtime.order_ids);
                                      });
         }
+        runtime.shard.replay_reports_to(nullptr, nullptr);
         if (!ok(status)) {
             fail(runtime.recovery, status);
             return;
@@ -443,6 +454,14 @@ void gateway_main(Venue& venue, const Options& options) noexcept {
         }
     }
     config.last_order_ids = venue.order_ids;
+    std::array<const engine::ReplayedReports*, core::kMaxShards> told{};
+    if (options.journaling() && options.retain_reports != 0) {
+        for (std::uint32_t shard = 0; shard < options.shards; ++shard) {
+            told[shard] = &venue.shards[shard].told;
+        }
+        config.replayed =
+            std::span<const engine::ReplayedReports* const>{told.data(), options.shards};
+    }
     config.latency = &runtime.latency;
     config.shards = std::span<engine::Shard* const>{venue.shard_pointers.data(), options.shards};
     config.routes = std::span<const gateway::Route>{venue.routes.data(), options.symbols};
@@ -451,6 +470,10 @@ void gateway_main(Venue& venue, const Options& options) noexcept {
     Status status = runtime.clock.calibrate();
     if (ok(status)) {
         status = runtime.gateway.init(config);
+    }
+    // The gateway has its own copy of what it wanted from these.
+    for (std::uint32_t shard = 0; shard < options.shards; ++shard) {
+        venue.shards[shard].told.release();
     }
     if (ok(status)) {
         status = runtime.gateway.local_endpoint(runtime.endpoint);
@@ -556,7 +579,8 @@ void print_stats(const Venue& venue, std::uint32_t shards) noexcept {
     std::printf("stats gateway sessions=%llu connections=%llu logins=%llu messages=%llu "
                 "rejected=%llu busy=%llu reports=%llu unsent=%llu protocol_errors=%llu "
                 "slow_consumers=%llu bad_credentials=%llu session_closes=%llu heartbeats=%llu "
-                "idle_timeouts=%llu login_timeouts=%llu recovered=%llu recoveries=%llu "
+                "idle_timeouts=%llu login_timeouts=%llu rebuilt=%llu recovered=%llu "
+                "recoveries=%llu "
                 "recovery_gaps=%llu duplicate_orders=%llu durable_waits=%llu\n",
                 static_cast<unsigned long long>(g.sessions.get()),
                 static_cast<unsigned long long>(g.connections.get()),
@@ -573,6 +597,7 @@ void print_stats(const Venue& venue, std::uint32_t shards) noexcept {
                 static_cast<unsigned long long>(g.heartbeats_out.get()),
                 static_cast<unsigned long long>(g.idle_timeouts.get()),
                 static_cast<unsigned long long>(g.login_timeouts.get()),
+                static_cast<unsigned long long>(g.reports_rebuilt.get()),
                 static_cast<unsigned long long>(g.reports_recovered.get()),
                 static_cast<unsigned long long>(g.recoveries.get()),
                 static_cast<unsigned long long>(g.recovery_gaps.get()),
@@ -899,6 +924,12 @@ void print_banner(const Venue& venue, const Options& options) noexcept {
                     "for the first %u clients (epoch %llu)\n",
                     options.retain_reports, options.retain_sessions,
                     static_cast<unsigned long long>(venue.gateway.gateway.epoch()));
+        const std::uint64_t rebuilt = venue.gateway.gateway.stats().reports_rebuilt;
+        if (rebuilt != 0) {
+            std::printf("clients: %llu reports from before this start are held again, as "
+                        "the journal has them\n",
+                        static_cast<unsigned long long>(rebuilt));
+        }
     } else {
         std::printf("clients: no reports are held: one missed is gone (--retain-reports 0)\n");
     }

@@ -243,6 +243,8 @@ expect venue2.log '^durable: nobody is told what a command did until it is on di
     "the venue did not say that it holds answers for the disk"
 expect venue2.log '^shard 1 replayed 7 commands$' "shard 1 was not rebuilt from its journal"
 expect venue2.log '^shard 0 replayed 3 commands$' "shard 0 was not rebuilt from its journal"
+expect venue2.log '^clients: 9 reports from before this start are held again, ' \
+    "the venue did not rebuild what it had told its clients"
 
 # The recovery service was rebuilt with it: it heard the journal replayed
 # onto the feed, and then the venue cancel everything that rested.
@@ -273,9 +275,11 @@ done
 # The maker's order had 6 left when the venue died, and the journal brought
 # it back. But nobody is connected to a venue that has just started, so it
 # was cancelled before the first client could log in. The maker comes back
-# as the same session, asks for whatever reports the venue holds for it, and
-# so learns of that cancel. Then it starts afresh, with order ids that carry
-# on above the one it used before the restart.
+# as the same session and asks for whatever reports the venue holds for it.
+# Those are the venue's record of the maker, rebuilt from the journal: what
+# it was told before the venue died, which it may or may not have heard,
+# and then that cancel. Then it starts afresh, with order ids that carry on
+# above the one it used before the restart.
 maker_order="$(sed -n 's/^accepted client_order_id=1 order_id=\([0-9]*\) .*/\1/p' "$work/maker.log")"
 [ -n "$maker_order" ] || fail "could not find the maker's order id"
 printf 'cancel %s\nsell 1 2 1000\nwait 300000\n' "$maker_order" |
@@ -284,8 +288,12 @@ printf 'cancel %s\nsell 1 2 1000\nwait 300000\n' "$maker_order" |
 maker_pid=$!
 wait_for maker2.log '^accepted client_order_id=2 '
 expect maker2.log '^logged in client_id=1 session=1$' "a session id must be the client id"
-expect maker2.log '^recovering reports 1 to 1$' "the maker was not offered the report it missed"
-expect maker2.log "^earlier #1: canceled order_id=$maker_order qty=6 reason=disconnected " \
+expect maker2.log '^recovering reports 1 to 3$' "the maker was not offered what the venue had told it"
+expect maker2.log "^earlier #1: accepted client_order_id=1 order_id=$maker_order " \
+    "the maker's reports from before the restart were not rebuilt"
+expect maker2.log "^earlier #2: executed order_id=$maker_order qty=4 price=1000 leaves=6 maker " \
+    "the maker's fill from before the restart was not rebuilt"
+expect maker2.log "^earlier #3: canceled order_id=$maker_order qty=6 reason=disconnected " \
     "the maker was not told that the restart cancelled its order"
 expect maker2.log '^caught up$' "the maker never finished recovering"
 expect maker2.log "^cancel rejected order_id=$maker_order reason=UnknownOrder\$" \
@@ -378,7 +386,7 @@ expect venue2.log '^stats durable records=14 p50_ns=[0-9]+ .* sync_max_ns=[0-9]+
     "the venue did not report how long its records took to be safe"
 expect venue2.log '^stats gateway .* idle_timeouts=1 login_timeouts=0 ' \
     "the venue did not count the client it gave up on"
-expect venue2.log '^stats gateway .* recovered=2 recoveries=2 recovery_gaps=0 duplicate_orders=1 ' \
+expect venue2.log '^stats gateway .* rebuilt=9 recovered=4 recoveries=2 recovery_gaps=0 duplicate_orders=1 ' \
     "the venue did not count the reports it sent again, or the order it ignored"
 expect venue2.log '^stats gateway .* durable_waits=[0-9]+$' "the venue does not count its waits for the disk"
 exec 9>&-

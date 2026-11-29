@@ -52,6 +52,14 @@ Status validate(const GatewayConfig& config) noexcept {
             Gateway::kMaxRetainedReports) {
         return Status::OutOfRange;
     }
+    if (!config.replayed.empty() && config.replayed.size() != config.shards.size()) {
+        return Status::InvalidArgument;
+    }
+    for (const engine::ReplayedReports* const replayed : config.replayed) {
+        if (replayed == nullptr) {
+            return Status::InvalidArgument;
+        }
+    }
     if (!config.last_order_ids.empty() &&
         config.last_order_ids.size() != std::size_t{Gateway::kMaxSessionId} + 1) {
         return Status::InvalidArgument;
@@ -149,6 +157,7 @@ Status Gateway::init(const GatewayConfig& config) noexcept {
     retain_sessions_ = config.retain_sessions;
     // Never zero, which a client sends to mean "no earlier connection".
     epoch_ = (config.epoch != 0) ? config.epoch : (sys::wall_now().raw() | 1U);
+    rebuild(config.replayed);
 
     if (const Status status = poller_.init(); !ok(status)) {
         return status;
@@ -605,6 +614,54 @@ std::byte* Gateway::held(core::SessionId session, std::uint64_t number) noexcept
     const std::size_t index = std::size_t{history} * retain_reports_ +
                               static_cast<std::size_t>((number - 1) & (retain_reports_ - 1));
     return history_ + index * wire::kMaxMessageSize;
+}
+
+void Gateway::rebuild(std::span<const engine::ReplayedReports* const> replayed) noexcept {
+    if (replayed.empty() || retain_reports_ == 0) {
+        return;
+    }
+    PLANCK_EXPECT(replayed.size() <= core::kMaxShards);
+    for (std::size_t id = 1; id < kSessionIds; ++id) {
+        const core::SessionId session{static_cast<std::uint16_t>(id)};
+        std::array<std::uint32_t, core::kMaxShards> next{};
+        std::uint64_t total = 0;
+        for (const engine::ReplayedReports* const shard : replayed) {
+            total += shard->kept(session);
+        }
+        // Only the latest are held, as with reports that arrive live.
+        std::uint64_t skip = (total > retain_reports_) ? (total - retain_reports_) : 0;
+        for (std::uint64_t taken = 0; taken < total; ++taken) {
+            // The earliest report not yet taken. Two shards cannot say
+            // which of them spoke first within one nanosecond, and then the
+            // lower shard goes first, so that every restart agrees.
+            std::size_t from = replayed.size();
+            for (std::size_t shard = 0; shard < replayed.size(); ++shard) {
+                if (next[shard] == replayed[shard]->kept(session)) {
+                    continue;
+                }
+                if (from == replayed.size() ||
+                    replayed[shard]->at(session, next[shard]).timestamp_ns <
+                        replayed[from]->at(session, next[from]).timestamp_ns) {
+                    from = shard;
+                }
+            }
+            PLANCK_ASSERT(from != replayed.size());
+            const engine::ReplayedReports::Entry& entry = replayed[from]->at(session, next[from]);
+            ++next[from];
+            if (skip != 0) {
+                --skip;
+                continue;
+            }
+            const std::uint64_t number = next_report_[id];
+            std::byte* const slot = held(session, number);
+            if (slot == nullptr) {
+                break;  // more sessions than there is room to hold reports for
+            }
+            std::memcpy(slot, entry.bytes.data(), entry.length);
+            next_report_[id] = number + 1;
+            ++stats_.reports_rebuilt;
+        }
+    }
 }
 
 std::uint64_t Gateway::oldest_held(core::SessionId session) const noexcept {

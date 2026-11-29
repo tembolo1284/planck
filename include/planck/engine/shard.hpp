@@ -151,6 +151,17 @@ public:
     // call this, and never while a gateway is feeding commands().
     [[nodiscard]] bool try_replay(const Command& command, std::uint64_t timestamp_ns) noexcept;
 
+    // A replaying shard puts no reports on its ring: the connections they
+    // were for are gone. Whoever wants them all the same is called with
+    // each one and the time of the command that caused it, on this thread.
+    // Null, which it is to begin with, means nobody does.
+    using ReplaySink = void (*)(void* context, const Report& report,
+                                std::uint64_t timestamp_ns) noexcept;
+    void replay_reports_to(ReplaySink sink, void* context) noexcept {
+        replay_sink_ = sink;
+        replay_context_ = context;
+    }
+
     // Finish the last command as far as the rings allow: carry on with a
     // close that is part way through and publish what is staged. True if
     // nothing is left to do. After the last try_replay(), call this until
@@ -331,6 +342,8 @@ private:
     std::uint32_t close_owners_left_ = 0;
     // Whether the close came from try_replay(), which reports to nobody.
     bool close_replayed_ = false;
+    ReplaySink replay_sink_ = nullptr;
+    void* replay_context_ = nullptr;
     // One command makes one journal entry, and the next command is not
     // taken until it has gone out, so a stage of one is enough.
     bool journal_pending_ = false;

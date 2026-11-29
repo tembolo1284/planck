@@ -665,6 +665,120 @@ TEST_F(ShardTest, ACloseLargerThanTheRingsResumesAndNothingOvertakesIt) {
     EXPECT_EQ(shard_->stats().commands, orders + 2);
 }
 
+// What a replaying shard hands to whoever asked for its reports.
+struct Kept {
+    std::vector<Report> reports;
+    std::vector<std::uint64_t> times;
+
+    static void take(void* self, const Report& report, std::uint64_t timestamp_ns) noexcept {
+        auto* const kept = static_cast<Kept*>(self);
+        kept->reports.push_back(report);
+        kept->times.push_back(timestamp_ns);
+    }
+};
+
+TEST_F(ShardTest, AReplayHandsWhoeverAsksTheReportsOfTheFirstRun) {
+    start(journaling_shard());
+    std::vector<Report> original;
+    std::vector<std::uint64_t> command_of;  // which command each report came from
+    std::vector<std::uint64_t> resting;
+    const auto run = [&](const Command& command) {
+        submit(command);
+        original.insert(original.end(), reports_.begin(), reports_.end());
+        command_of.insert(command_of.end(), reports_.size(), shard_->sequence());
+    };
+    for (std::uint32_t round = 0; round < 120; ++round) {
+        const auto price = static_cast<std::int32_t>(1000 + (round % 7));
+        run(new_order(1, 3, Side::Sell, price, 3 + (round % 4), next_client_id_++));
+        resting.push_back(as<wire::OrderAccepted>(reports_.at(0)).order_id);
+        if (round % 3 == 0) {
+            run(new_order(2, 3, Side::Buy, 1003, 5, next_client_id_++, TimeInForce::ImmediateOrCancel));
+        }
+        if (round % 5 == 0) {
+            run(cancel_order(1, resting[round / 2]));
+        }
+        if (round % 11 == 0) {
+            run(new_order(3, 3, Side::Buy, 5000, 1, next_client_id_++));
+        }
+    }
+    run(test::session_closed(1));
+    const std::vector<JournalEntry> entries = drain_journal(*shard_);
+    ASSERT_GT(original.size(), 300U);
+    ASSERT_GT(shard_->stats().disconnect_cancels, 10U);
+
+    auto rebuilt = std::make_unique<Shard>();
+    ASSERT_EQ(rebuilt->init(journaling_shard()), Status::Ok);
+    Kept kept;
+    rebuilt->replay_reports_to(&Kept::take, &kept);
+    for (const JournalEntry& entry : entries) {
+        ASSERT_TRUE(rebuilt->try_replay(entry.command, entry.timestamp_ns));
+        rebuilt->market().drain(1U << 20, [](const MarketEvent&) noexcept {});
+    }
+
+    ASSERT_EQ(kept.reports.size(), original.size());
+    for (std::size_t i = 0; i < original.size(); ++i) {
+        ASSERT_EQ(kept.reports[i].session, original[i].session) << "report " << i;
+        ASSERT_EQ(kept.reports[i].length, original[i].length) << "report " << i;
+        ASSERT_EQ(std::memcmp(kept.reports[i].bytes.data(), original[i].bytes.data(),
+                              original[i].length),
+                  0)
+            << "report " << i << " is not what the session was told the first time";
+        ASSERT_EQ(kept.times[i], entries[command_of[i] - 1].timestamp_ns)
+            << "report " << i << " does not carry the time of its command";
+    }
+    Report unwanted;
+    EXPECT_FALSE(rebuilt->reports().try_pop(unwanted)) << "a replayed report went on the ring too";
+
+    // Once nobody is asking, nobody is told. And live reports never go
+    // that way at all.
+    rebuilt->replay_reports_to(nullptr, nullptr);
+    const std::size_t before = kept.reports.size();
+    ASSERT_TRUE(rebuilt->try_replay(new_order(4, 3, Side::Buy, 950, 1, 1), entries.back().timestamp_ns + 1));
+    rebuilt->replay_reports_to(&Kept::take, &kept);
+    ASSERT_TRUE(rebuilt->commands().try_push(new_order(4, 3, Side::Buy, 950, 1, 2)));
+    ASSERT_EQ(rebuilt->poll(), 1U);
+    EXPECT_EQ(kept.reports.size(), before);
+    EXPECT_TRUE(rebuilt->reports().try_pop(unwanted)) << "the live report did not reach its ring";
+}
+
+TEST_F(ShardTest, AReplayedCloseLargerThanTheStageIsHandedOverWhole) {
+    ShardConfig config = small_shard();
+    config.market_ring_capacity = static_cast<std::uint32_t>(Shard::kStageCapacity);
+    start(config);
+    Kept kept;
+    shard_->replay_reports_to(&Kept::take, &kept);
+    const std::size_t orders = (3 * Shard::kStageCapacity) + 5;
+    std::uint64_t now = 1'000;
+    const auto replay = [&](const Command& command) {
+        std::size_t tries = 0;
+        while (!shard_->try_replay(command, now)) {
+            collect();
+            ASSERT_LT(++tries, 100U);
+        }
+        ++now;
+    };
+    for (std::size_t i = 0; i < orders; ++i) {
+        replay(new_order(1, 3, Side::Buy, 950, 1, i));
+    }
+    collect();
+    ASSERT_EQ(kept.reports.size(), orders);
+    const std::uint64_t closed_at = now;
+    replay(test::session_closed(1));
+    std::size_t tries = 0;
+    while (!shard_->try_finish()) {
+        collect();
+        ASSERT_LT(++tries, 100U);
+    }
+    collect();
+    EXPECT_GT(tries, 0U) << "the test meant the close to be interrupted";
+    ASSERT_EQ(kept.reports.size(), 2 * orders);
+    for (std::size_t i = orders; i < 2 * orders; ++i) {
+        ASSERT_EQ(as<wire::Canceled>(kept.reports[i]).reason, wire::CancelReason::Disconnected) << i;
+        ASSERT_EQ(kept.times[i], closed_at) << "cancel " << i << " lost the time of the close";
+    }
+    EXPECT_TRUE(reports_.empty());
+}
+
 TEST_F(ShardTest, AReplayedCloseLargerThanTheStageStillTellsNobody) {
     ShardConfig config = small_shard();
     config.market_ring_capacity = static_cast<std::uint32_t>(Shard::kStageCapacity);

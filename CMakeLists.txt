@@ -97,6 +97,7 @@ add_library(planck::wire ALIAS planck_wire)
 target_link_libraries(planck_wire PUBLIC planck_core)
 
 add_library(planck_engine STATIC
+    src/engine/replayed_reports.cpp
     src/engine/shard.cpp
 )
 add_library(planck::engine ALIAS planck_engine)
