@@ -16,6 +16,7 @@ planckd [options]
 | `--feed ADDRESS:PORT` | `239.255.42.1:30001` | Market data, UDP. Shard N sends to PORT + N. A multicast group or a plain address. |
 | `--retransmit ADDRESS:PORT` | `0.0.0.0:30000` | Where feed retransmit requests arrive |
 | `--recovery ADDRESS:PORT` | none | Where subscribers that have lost their place ask for a snapshot or a replay, over TCP. Without it there is no recovery service. About 100 bytes of memory for each order of `--orders`, per shard. |
+| `--book-export FILE` | none | After a clean shutdown, write every order still resting to FILE as CSV: instrument, order id, side, price in ticks, quantity left. FILE must not exist. Not written if the venue stopped because its journal failed. |
 | `--shards N` | 1 | Matching threads, 1 to 16 |
 | `--symbols N` | 8 | Symbols traded, ids 1 to N. Symbol S trades on shard S mod the shard count. |
 | `--band-low TICKS` | 0 | Lowest price accepted, every symbol |

@@ -237,7 +237,7 @@ expect dump.log '^7 .* session=2 closed$' "the taker's departure is not in the j
 
 # The second life tells nobody anything until it is on disk. Everything
 # below must work exactly as it did before, only later by one sync.
-start_venue venue2.log --durable
+start_venue venue2.log --durable --book-export "$work/book.csv"
 expect venue2.log '^journal in .*, synced within 0 ms$' "--durable did not make the journal sync at once"
 expect venue2.log '^durable: nobody is told what a command did until it is on disk$' \
     "the venue did not say that it holds answers for the disk"
@@ -374,6 +374,11 @@ kill -TERM "$venue_pid"
 wait "$venue_pid" || fail "the venue did not exit cleanly"
 venue_pid=""
 expect venue2.log '^stopping$' "the venue did not notice the signal"
+# Asked to, it writes what was still resting when it stopped: here nothing,
+# so the file is its heading and no more.
+expect venue2.log '^book export rows=0 file=' "the venue did not export its books on the way out"
+[ "$(cat "$work/book.csv")" = "instrument_id,order_id,side,price_ticks,remaining_quantity" ] ||
+    fail "the book export of an empty venue is not just its heading"
 expect venue2.log '^stats engine commands=24 accepted=7 rejected=2 trades=2 cancels=1 disconnect_cancels=4 resting=0 ' \
     "the venue's final counters are wrong"
 expect venue2.log '^stats feed messages=13 ' "the venue's feed counters are wrong"

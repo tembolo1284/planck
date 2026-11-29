@@ -22,6 +22,7 @@
 #include "planck/core/hint.hpp"
 #include "planck/engine/shard.hpp"
 #include "planck/feed/publisher.hpp"
+#include "planck/recovery/service.hpp"
 #include "planck/gateway/gateway.hpp"
 #include "planck/journal/recorder.hpp"
 #include "planck/journal/replay.hpp"
@@ -51,6 +52,9 @@ constexpr char kUsage[] =
     "  --feed ADDRESS:PORT        market data, UDP. Shard N   (239.255.42.1:30001)\n"
     "                             sends to PORT + N. A multicast group or a plain address.\n"
     "  --retransmit ADDRESS:PORT  feed retransmit requests    (0.0.0.0:30000)\n"
+    "  --recovery ADDRESS:PORT    feed recovery, TCP: the books as a snapshot, and\n"
+    "                             messages missed, for a subscriber that has lost\n"
+    "                             its place. Without this there is none.\n"
     "  --shards N                 matching threads, 1 to 16   (1)\n"
     "  --symbols N                symbols traded, ids 1 to N  (8)\n"
     "                             Symbol S trades on shard S mod N.\n"
@@ -100,6 +104,8 @@ struct Options {
     net::Endpoint listen{net::kAnyAddress, apps::kDefaultOrderPort};
     net::Endpoint feed{apps::kDefaultFeedGroup, apps::kDefaultFeedPort};
     net::Endpoint retransmit{net::kAnyAddress, apps::kDefaultRetransmitPort};
+    // Port 0 means no recovery service.
+    net::Endpoint recovery{net::kAnyAddress, 0};
     std::uint32_t shards = 1;
     std::uint32_t symbols = 8;
     std::int32_t band_low = 0;
@@ -129,6 +135,7 @@ struct Options {
 
     [[nodiscard]] bool journaling() const noexcept { return !journal.empty(); }
     [[nodiscard]] bool restricted() const noexcept { return !clients.empty(); }
+    [[nodiscard]] bool recovering() const noexcept { return recovery.port != 0; }
 };
 
 // A counter one thread writes and another reads. The components keep plain
@@ -250,7 +257,7 @@ struct PublisherRuntime {
     std::thread thread;
     net::Endpoint endpoint{};
     Counter messages, datagrams, heartbeats, send_failures, retransmit_requests,
-        retransmitted_messages, retransmit_refused;
+        retransmitted_messages, retransmit_refused, retransmit_limited, tee_dropped;
 
     void publish_stats() noexcept {
         const feed::PublisherStats& s = publisher.stats();
@@ -261,6 +268,40 @@ struct PublisherRuntime {
         retransmit_requests.set(s.retransmit_requests);
         retransmitted_messages.set(s.retransmitted_messages);
         retransmit_refused.set(s.retransmit_refused);
+        retransmit_limited.set(s.retransmit_limited);
+        tee_dropped.set(s.tee_dropped);
+    }
+};
+
+struct RecoveryRuntime {
+    planck::recovery::Service service;
+    Lifecycle life;
+    std::thread thread;
+    net::Endpoint endpoint{};
+    Counter messages, streams_lost, connections, open, refused, snapshot_requests,
+        snapshots_made, replay_requests, replayed_messages, rejected, protocol_errors, timeouts,
+        overruns, bytes_out;
+
+    void publish_stats() noexcept {
+        const planck::recovery::ServiceStats& s = service.stats();
+        std::uint64_t all_rejected = 0;
+        for (const std::uint64_t count : s.rejected) {
+            all_rejected += count;
+        }
+        messages.set(s.messages);
+        streams_lost.set(s.streams_lost);
+        connections.set(s.connections);
+        open.set(service.connections());
+        refused.set(s.connections_refused);
+        snapshot_requests.set(s.snapshot_requests);
+        snapshots_made.set(s.snapshots_made);
+        replay_requests.set(s.replay_requests);
+        replayed_messages.set(s.replayed_messages);
+        rejected.set(all_rejected);
+        protocol_errors.set(s.protocol_errors);
+        timeouts.set(s.timeouts);
+        overruns.set(s.replay_overruns);
+        bytes_out.set(s.bytes_out);
     }
 };
 
@@ -311,6 +352,7 @@ struct Venue {
     std::array<ShardRuntime, core::kMaxShards> shards;
     GatewayRuntime gateway;
     PublisherRuntime publisher;
+    RecoveryRuntime recovery;
     JournalRuntime journal;
     // Written by each shard's thread before its life reaches Running.
     std::array<std::uint64_t, core::kMaxShards> fingerprints{};
@@ -324,6 +366,9 @@ struct Venue {
     std::array<engine::SymbolConfig, core::kMaxSymbols> symbols{};
     std::array<gateway::Route, core::kMaxSymbols> routes{};
     std::array<net::Endpoint, core::kMaxShards> destinations{};
+    // Where the publisher copies each stream for the recovery service. Set
+    // by main once that service is up, before the publisher starts.
+    std::array<feed::Tee*, core::kMaxShards> tees{};
     // Loaded by main before any thread starts, and read-only from then on.
     gateway::Credentials credentials;
 
@@ -494,6 +539,9 @@ void publisher_main(Venue& venue, const Options& options) noexcept {
     config.destinations =
         std::span<const net::Endpoint>{venue.destinations.data(), options.shards};
     config.retransmit_listen = options.retransmit;
+    if (options.recovering()) {
+        config.tee = std::span<feed::Tee* const>{venue.tees.data(), options.shards};
+    }
     config.hold_until_durable = options.durable;
     config.pin = options.pin;
     config.cpu = options.cpus[options.shards + 1];
@@ -508,6 +556,32 @@ void publisher_main(Venue& venue, const Options& options) noexcept {
     runtime.life.state.store(State::Running);
     drive(runtime, venue.stop_io, options.idle,
           [&runtime]() noexcept { return runtime.publisher.poll(); });
+}
+
+// The recovery service is nobody's hot path: it is never pinned and never
+// spins.
+void recovery_main(Venue& venue, const Options& options) noexcept {
+    RecoveryRuntime& runtime = venue.recovery;
+    std::array<planck::recovery::StreamConfig, core::kMaxShards> streams{};
+    for (std::uint32_t i = 0; i < options.shards; ++i) {
+        streams[i] = planck::recovery::StreamConfig{
+            .stream_id = venue.shards[i].shard.id().raw(), .order_capacity = options.orders};
+    }
+    planck::recovery::ServiceConfig config;
+    config.streams =
+        std::span<const planck::recovery::StreamConfig>{streams.data(), options.shards};
+    config.listen = options.recovery;
+    Status status = runtime.service.init(config);
+    if (ok(status)) {
+        status = runtime.service.local_endpoint(runtime.endpoint);
+    }
+    if (!ok(status)) {
+        fail(runtime.life, status);
+        return;
+    }
+    runtime.life.state.store(State::Running);
+    drive(runtime, venue.stop_io, (options.idle == Idle::Spin) ? Idle::Yield : options.idle,
+          [&runtime]() noexcept { return runtime.service.poll(); });
 }
 
 void journal_main(Venue& venue, const Options& options) noexcept {
@@ -604,14 +678,37 @@ void print_stats(const Venue& venue, std::uint32_t shards) noexcept {
                 static_cast<unsigned long long>(g.duplicate_orders.get()),
                 static_cast<unsigned long long>(g.durable_waits.get()));
     std::printf("stats feed messages=%llu datagrams=%llu heartbeats=%llu send_failures=%llu "
-                "retransmit_requests=%llu retransmitted=%llu refused=%llu\n",
+                "retransmit_requests=%llu retransmitted=%llu refused=%llu limited=%llu\n",
                 static_cast<unsigned long long>(p.messages.get()),
                 static_cast<unsigned long long>(p.datagrams.get()),
                 static_cast<unsigned long long>(p.heartbeats.get()),
                 static_cast<unsigned long long>(p.send_failures.get()),
                 static_cast<unsigned long long>(p.retransmit_requests.get()),
                 static_cast<unsigned long long>(p.retransmitted_messages.get()),
-                static_cast<unsigned long long>(p.retransmit_refused.get()));
+                static_cast<unsigned long long>(p.retransmit_refused.get()),
+                static_cast<unsigned long long>(p.retransmit_limited.get()));
+    const RecoveryRuntime& r = venue.recovery;
+    if (r.life.state.load() == State::Running) {
+        std::printf("stats recovery open=%llu connections=%llu refused=%llu snapshots=%llu "
+                    "made=%llu replays=%llu replayed=%llu rejected=%llu protocol_errors=%llu "
+                    "timeouts=%llu overruns=%llu bytes=%llu messages=%llu streams_lost=%llu "
+                    "tee_dropped=%llu\n",
+                    static_cast<unsigned long long>(r.open.get()),
+                    static_cast<unsigned long long>(r.connections.get()),
+                    static_cast<unsigned long long>(r.refused.get()),
+                    static_cast<unsigned long long>(r.snapshot_requests.get()),
+                    static_cast<unsigned long long>(r.snapshots_made.get()),
+                    static_cast<unsigned long long>(r.replay_requests.get()),
+                    static_cast<unsigned long long>(r.replayed_messages.get()),
+                    static_cast<unsigned long long>(r.rejected.get()),
+                    static_cast<unsigned long long>(r.protocol_errors.get()),
+                    static_cast<unsigned long long>(r.timeouts.get()),
+                    static_cast<unsigned long long>(r.overruns.get()),
+                    static_cast<unsigned long long>(r.bytes_out.get()),
+                    static_cast<unsigned long long>(r.messages.get()),
+                    static_cast<unsigned long long>(r.streams_lost.get()),
+                    static_cast<unsigned long long>(p.tee_dropped.get()));
+    }
     if (g.latency_count.get() != 0) {
         std::printf("stats latency reports=%llu p50_ns=%llu p99_ns=%llu p999_ns=%llu max_ns=%llu\n",
                     static_cast<unsigned long long>(g.latency_count.get()),
@@ -754,6 +851,7 @@ void print_stats(const Venue& venue, std::uint32_t shards) noexcept {
     const bool parsed =
         args.endpoint("--listen", options.listen) && args.endpoint("--feed", options.feed) &&
         args.endpoint("--retransmit", options.retransmit) &&
+        args.endpoint("--recovery", options.recovery) &&
         args.number<std::uint32_t>("--shards", options.shards, 1, core::kMaxShards) &&
         args.number<std::uint32_t>("--symbols", options.symbols, 1, core::kMaxSymbols - 1) &&
         args.number<std::int32_t>("--band-low", options.band_low, -(1 << 30), 1 << 30) &&
@@ -826,6 +924,7 @@ void shut_down(Venue& venue, std::uint32_t shards) noexcept {
     venue.stop_io.store(true);
     join(venue.gateway.thread);
     join(venue.publisher.thread);
+    join(venue.recovery.thread);
     venue.stop_journal.store(true);
     join(venue.journal.thread);
 }
@@ -848,6 +947,18 @@ void shut_down(Venue& venue, std::uint32_t shards) noexcept {
     }
     if (!up) {
         return false;
+    }
+
+    // The recovery service goes up before the publisher, which hands it a
+    // copy of every message from the first.
+    if (options.recovering()) {
+        venue.recovery.thread = std::thread([&venue, &options] { recovery_main(venue, options); });
+        if (!started(venue.recovery.life, "the feed recovery service")) {
+            return false;
+        }
+        for (std::uint32_t i = 0; i < options.shards; ++i) {
+            venue.tees[i] = venue.recovery.service.tee(i);
+        }
     }
 
     // The publisher needs the shards to exist. It goes up before anything
@@ -935,6 +1046,13 @@ void print_banner(const Venue& venue, const Options& options) noexcept {
     }
     std::printf("retransmit requests on %s\n",
                 apps::format_endpoint(venue.publisher.endpoint).c_str());
+    if (options.recovering()) {
+        std::printf("feed recovery on %s\n",
+                    apps::format_endpoint(venue.recovery.endpoint).c_str());
+    } else {
+        std::printf("feed recovery: none. A subscriber that falls further behind than the "
+                    "retransmit history cannot catch up (--recovery)\n");
+    }
     if (options.journaling()) {
         std::printf("journal in %.*s, synced within %u ms\n",
                     static_cast<int>(options.journal.size()), options.journal.data(),
@@ -1115,4 +1233,3 @@ int main(int argc, char** argv) {
     }
     return run(options);
 }
-
