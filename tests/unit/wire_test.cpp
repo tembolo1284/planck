@@ -180,6 +180,17 @@ TEST(Names, RejectCodes) {
     EXPECT_EQ(to_string(static_cast<RejectCode>(77)), "Unknown");
 }
 
+TEST(Names, RecoveryRejectReasons) {
+    EXPECT_EQ(to_string(RecoveryRejectReason::UnsupportedVersion), "UnsupportedVersion");
+    EXPECT_EQ(to_string(RecoveryRejectReason::UnknownStream), "UnknownStream");
+    EXPECT_EQ(to_string(RecoveryRejectReason::TooOld), "TooOld");
+    EXPECT_EQ(to_string(RecoveryRejectReason::TooMany), "TooMany");
+    EXPECT_EQ(to_string(RecoveryRejectReason::Busy), "Busy");
+    EXPECT_EQ(to_string(RecoveryRejectReason::NotReady), "NotReady");
+    EXPECT_EQ(to_string(RecoveryRejectReason::NotYet), "NotYet");
+    EXPECT_EQ(to_string(static_cast<RecoveryRejectReason>(77)), "Unknown");
+}
+
 template <Message T>
 void append(std::vector<std::byte>& stream, const T& message) {
     const std::size_t at = stream.size();

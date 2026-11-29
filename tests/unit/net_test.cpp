@@ -5,6 +5,8 @@
 #include <span>
 #include <string_view>
 
+#include <sys/socket.h>
+
 #include "planck/net/address.hpp"
 #include "planck/net/poller.hpp"
 #include "planck/net/socket.hpp"
@@ -203,6 +205,27 @@ TEST(Udp, AMulticastGroupCanBeSharedOnOneHost) {
     }
     Socket second;
     EXPECT_EQ(udp_open_receiver(group, second), Status::Ok);
+}
+
+TEST(Tcp, ASendBufferCanBeBounded) {
+    Socket listener;
+    ASSERT_EQ(tcp_listen({kLoopback, 0}, listener), Status::Ok);
+    Endpoint where;
+    ASSERT_EQ(listener.local_endpoint(where), Status::Ok);
+    Socket client;
+    ASSERT_EQ(tcp_connect(where, client), Status::Ok);
+    Socket server;
+    Endpoint peer;
+    ASSERT_TRUE(eventually([&] { return tcp_accept(listener, server, peer) == Status::Ok; }));
+
+    EXPECT_EQ(server.set_send_buffer(0), Status::InvalidArgument);
+    ASSERT_EQ(server.set_send_buffer(std::size_t{64} << 10), Status::Ok);
+    // The kernel keeps twice what it is asked for, for its own bookkeeping.
+    int kept = 0;
+    socklen_t size = sizeof(kept);
+    ASSERT_EQ(::getsockopt(server.fd(), SOL_SOCKET, SO_SNDBUF, &kept, &size), 0);
+    EXPECT_GE(kept, 64 << 10);
+    EXPECT_LE(kept, 2 * (64 << 10));
 }
 
 TEST(PollerTest, ReportsOnlySocketsWithData) {

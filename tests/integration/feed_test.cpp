@@ -195,6 +195,19 @@ TEST(PublisherConfigTest, RejectsBadConfigurations) {
         << "waiting for the disk, on a shard that has none";
     EXPECT_EQ(init_with([](PublisherConfig& c) { c.heartbeat_interval = core::Nanos{0}; }),
               Status::InvalidArgument);
+
+    Tee ready;
+    std::vector<FeedRecord> storage(64);
+    ASSERT_EQ(ready.init(storage), Status::Ok);
+    Tee never_set_up;
+    Tee* const two_tees[] = {&ready, &ready};
+    Tee* const no_tee[] = {nullptr};
+    Tee* const raw_tee[] = {&never_set_up};
+    EXPECT_EQ(init_with([&](PublisherConfig& c) { c.tee = two_tees; }), Status::InvalidArgument)
+        << "one tee per shard, or none";
+    EXPECT_EQ(init_with([&](PublisherConfig& c) { c.tee = no_tee; }), Status::InvalidArgument);
+    EXPECT_EQ(init_with([&](PublisherConfig& c) { c.tee = raw_tee; }), Status::InvalidArgument)
+        << "a ring with no storage";
 }
 
 TEST_F(FeedTest, EveryEventGoesOutNumberedFromOne) {

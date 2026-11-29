@@ -76,4 +76,24 @@ std::string_view to_string(RejectCode code) noexcept {
     return kRejectNames[index];
 }
 
+std::string_view to_string(RecoveryRejectReason reason) noexcept {
+    switch (reason) {
+        case RecoveryRejectReason::UnsupportedVersion:
+            return "UnsupportedVersion";
+        case RecoveryRejectReason::UnknownStream:
+            return "UnknownStream";
+        case RecoveryRejectReason::TooOld:
+            return "TooOld";
+        case RecoveryRejectReason::TooMany:
+            return "TooMany";
+        case RecoveryRejectReason::Busy:
+            return "Busy";
+        case RecoveryRejectReason::NotReady:
+            return "NotReady";
+        case RecoveryRejectReason::NotYet:
+            return "NotYet";
+    }
+    return "Unknown";
+}
+
 }  // namespace planck::wire

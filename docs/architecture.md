@@ -35,6 +35,10 @@ structural. Choices that could still go another way are in
 +---------+  commands   +---------+  market events   +-----------+
 | gateway | ----------> |  shard  | ---------------> | publisher | <-- retransmit
 |         | <---------- |         |                  +-----------+     requests
+|         |             |         |                        | copy of the feed
+|         |             |         |                  +-----------+ <-- snapshot and
+|         |             |         |                  | recovery  |     replay requests,
+|         |             |         |                  +-----------+     TCP
 +---------+   reports   |  books  |  journal entries +-----------+
                         +---------+ ---------------> | recorder  | --> shard-NN.journal
                                                      +-----------+
@@ -45,6 +49,7 @@ structural. Choices that could still go another way are in
 | shard | 1 to 16 | Order store, books for its symbols, its four rings | Matches. Nothing else. |
 | gateway | 1 | Every client connection | Frames bytes, validates, routes commands in, copies reports out |
 | publisher | 1 | The feed sockets and retransmit history | Numbers market events, packs them into datagrams, answers retransmit requests |
+| recovery | 0 or 1 | A copy of every stream's books, and its recent messages | Applies the feed to the copy, answers snapshot and replay requests over TCP |
 | recorder | 0 or 1 | The journal files | Drains journal rings to disk and syncs |
 
 | Ring | Element | Size | Producer | Consumer |
@@ -53,6 +58,7 @@ structural. Choices that could still go another way are in
 | reports | `Report`, 64 bytes | 65,536 | shard | gateway |
 | market | `MarketEvent`, 48 bytes | 65,536 | shard | publisher |
 | journal | `JournalEntry`, 48 bytes | off by default | shard | recorder |
+| tee | `FeedRecord`, 64 bytes | 65,536, with `--recovery` | publisher | recovery |
 
 Sizes are the defaults in `ShardConfig`. Each shard has its own set.
 
@@ -371,8 +377,25 @@ is one class.
 - A subscriber uses the same class the other way round: `reset()`,
   `restore()` each order of a snapshot, then `apply()` the feed.
 
-The service that owns one image per stream and answers requests over TCP
-is step 5b.
+- **`Service`**: one thread, started by `planckd --recovery`. For every
+  stream it owns a `BookImage`, the last 65,536 messages, and one
+  snapshot buffer. The publisher hands it a numbered copy of everything
+  it publishes, through one ring per stream (`feed/tee.hpp`), and never
+  waits: when the ring is full the copy is dropped and counted. The
+  service sees the hole in the numbers and from then on refuses to vouch
+  for that stream (W-111).
+- It answers two requests over TCP (S-39). A snapshot is written into the
+  stream's buffer and sent from there, so several subscribers who ask
+  together are sent the same bytes and the books are walked once. A
+  replay is copied out of the history 16 KiB at a time, and each time the
+  service checks that what it is about to send has not been overwritten.
+- Everything a subscriber can cause is bounded, because this is the one
+  port of a venue that answers strangers with more than it was sent:
+  connections in all and per address, requests per second, messages per
+  replay, how often a snapshot is made, how long an answer may take, how
+  long a connection may idle, and how much unsent data the kernel may
+  hold for a connection that has stopped reading.
+- It is not on anyone's hot path. It is never pinned and never spins.
 
 ### journal (`include/planck/journal/`)
 

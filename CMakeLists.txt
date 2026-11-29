@@ -132,10 +132,11 @@ target_link_libraries(planck_feed PUBLIC planck_engine planck_net)
 
 # Market data recovery: a copy of the books made from the feed.
 add_library(planck_recovery STATIC
+    src/recovery/service.cpp
     src/recovery/book_image.cpp
 )
 add_library(planck::recovery ALIAS planck_recovery)
-target_link_libraries(planck_recovery PUBLIC planck_wire planck_mem)
+target_link_libraries(planck_recovery PUBLIC planck_engine planck_net)
 
 add_library(planck_journal STATIC
     src/journal/format.cpp

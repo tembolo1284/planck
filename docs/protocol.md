@@ -396,8 +396,8 @@ Add on `MdAddOrder`, subtract on `MdExecuted` and remove at zero, remove on
 reference.
 
 You must start from sequence 1, or from within the venue's retransmit
-history. Snapshots are defined, under "Market data recovery" below, and not
-yet served (W-10).
+history. A subscriber further behind than that asks the recovery service
+for a snapshot: see "Market data recovery" below.
 
 ### Recovering a gap
 
@@ -424,9 +424,10 @@ retransmit history holds. It connects to the venue's recovery service over
 TCP and asks one of two questions. TCP, because an answer can be large and
 then goes only to whoever really asked (S-38).
 
-**The messages are final and both codecs have them. The service that
-answers them is step 5b of the plan and is not in `planckd` yet.** Until it
-is, they are a contract to build against.
+The service is part of the venue: `planckd --recovery ADDRESS:PORT`.
+Without that option a venue has none. It needs no login. Market data is
+public, and everything a subscriber can make the service do is limited
+(see "What the service will and will not do" below).
 
 | You send | The venue answers |
 |----------|-------------------|
@@ -459,6 +460,41 @@ numbered `last_sequence` and before the next.
 **Until you have a snapshot and are applying the feed after it with no
 gap, your book is stale.** Say so to whatever uses it. A book that is
 quietly wrong is the failure this exists to prevent.
+
+### What the service will and will not do
+
+- **One answer at a time.** The service reads nothing from a connection
+  while it is answering it. Send the next request whenever you like. It
+  is read when the answer before it has gone.
+- **A snapshot can be a little old.** A stream's snapshot is made at most
+  once every 100 ms, and everyone who asks inside that time gets the same
+  one. Its `last_sequence` says how old. It is exactly as usable: the
+  messages after it are still held.
+- **A replay is at most 16,384 messages.** Ask for more and the answer is
+  `TooMany`. The service holds the last 65,536 messages of each stream.
+  Older than that is `TooOld`, and the way back is a snapshot.
+- **20 requests a second** for one connection, with a burst of 20. Past
+  that the answer is `Busy`, at once. Wait and ask again.
+- **`Busy` to a snapshot request** can also mean that somebody slow is
+  still being sent the last snapshot, which cannot be replaced until they
+  finish or are dropped. Ask again.
+- **Read your answer.** A connection that has not taken the whole of an
+  answer within 10 seconds is closed. So is one that asks nothing for 30
+  seconds. Connect when you need to recover, not for the day.
+- **4 connections from one address, 64 in all.** One more is closed as
+  soon as it is made, with no message.
+- **A replay that the feed overtakes is cut short.** If the messages still
+  owed to you are overwritten while you read slowly, the connection is
+  closed after the last true message. You never get a wrong one. Count
+  what arrived against `ReplayBegin.count`.
+- **`NotReady` does not pass.** It means the service lost its own place in
+  that stream and will not vouch for its books again until the venue
+  restarts (W-111). The live feed and the UDP retransmit are unaffected.
+- Anything that is not one of the two requests, or a request with a
+  reserved field set, closes the connection.
+
+These numbers are the defaults of `recovery::ServiceConfig`. `planckd`
+has no options for them yet (W-113).
 
 ### Recovery messages
 

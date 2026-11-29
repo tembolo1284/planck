@@ -15,6 +15,7 @@ planckd [options]
 | `--listen ADDRESS:PORT` | `0.0.0.0:9000` | Order entry, TCP |
 | `--feed ADDRESS:PORT` | `239.255.42.1:30001` | Market data, UDP. Shard N sends to PORT + N. A multicast group or a plain address. |
 | `--retransmit ADDRESS:PORT` | `0.0.0.0:30000` | Where feed retransmit requests arrive |
+| `--recovery ADDRESS:PORT` | none | Where subscribers that have lost their place ask for a snapshot or a replay, over TCP. Without it there is no recovery service. About 100 bytes of memory for each order of `--orders`, per shard. |
 | `--shards N` | 1 | Matching threads, 1 to 16 |
 | `--symbols N` | 8 | Symbols traded, ids 1 to N. Symbol S trades on shard S mod the shard count. |
 | `--band-low TICKS` | 0 | Lowest price accepted, every symbol |
@@ -50,6 +51,7 @@ clients: 12 listed in /etc/planck/clients
 clients: one heard nothing from for 5000 ms is disconnected
 clients: the last 1024 reports of each are held for it to ask for again, for the first 256 clients (epoch 1795800218734426517)
 retransmit requests on 0.0.0.0:30000
+feed recovery on 0.0.0.0:30100
 journal in /var/planck, synced within 10 ms
 durable: no. A command is answered before it is on disk (--durable)
 if the journal fails the venue stops
@@ -211,6 +213,9 @@ stats gateway sessions connections logins messages rejected busy reports
               durable_waits
 stats feed    messages datagrams heartbeats send_failures retransmit_requests
               retransmitted refused
+stats recovery open connections refused snapshots made replays replayed
+              rejected protocol_errors timeouts overruns bytes messages
+              streams_lost tee_dropped
 stats latency reports p50_ns p99_ns p999_ns max_ns
 stats journal records bytes syncs discarded failed
 stats durable records p50_ns p99_ns p999_ns max_ns sync_p50_ns sync_p99_ns
@@ -238,6 +243,12 @@ What to watch:
 | `gateway protocol_errors` | Clients sent bytes that are not the protocol |
 | `feed send_failures` | The kernel refused datagrams. Subscribers will have gaps. |
 | `feed refused` | Retransmit requests for data older than the history. Those subscribers are lost (W-10). |
+| `recovery streams_lost` | The recovery service fell too far behind the publisher and has given up on a stream: every request for it is `NotReady` until the venue restarts (W-111). `tee_dropped` is how many messages it missed. The feed itself lost nothing. |
+| `recovery refused` | Connections closed on arrival: 64 were open, or 4 from that address. A few is a subscriber reconnecting hard. Many is somebody leaning on the port. |
+| `recovery rejected` | Requests answered with a reason and not with data. Mostly `Busy` and `TooOld`: subscribers asking too fast, or for more than the history holds. |
+| `recovery timeouts` | Connections dropped for idling 30 seconds, which is normal, or for not reading an answer within 10, which is a subscriber too slow to recover this way. |
+| `recovery overruns` | Replays cut short because the feed overwrote what was still owed. The subscriber must ask again, for a snapshot. |
+| `recovery snapshots`, `made` | Snapshot requests, and how many times the books were really walked. The difference is requests that shared one. |
 | `journal failed` | **The journal has stopped. See below.** |
 | `journal discarded` | A torn tail was cut off at startup. Normal after a crash. |
 | `durable p50_ns` and the rest | How long records waited to be safe on disk: from the recorder taking a record to the end of the sync that covered it. `records` is how many have been synced. At the default `--journal-sync 10` expect about half the interval at the median and all of it at the top. This is the window a power cut can lose (W-70). |
@@ -372,6 +383,8 @@ Prints the market data feed.
 ```
 planck-mdtap [--listen ADDRESS:PORT] [--stream N] [--retransmit ADDRESS:PORT]
              [--from-start] [--count N] [--quiet]
+planck-mdtap --recovery ADDRESS:PORT [--stream N] [--snapshot]
+             [--replay-from SEQUENCE] [--count N]
 ```
 
 `--listen` defaults to 239.255.42.1:30001 plus the stream number. With
@@ -380,6 +393,13 @@ reported. `--from-start` asks the venue to resend from sequence 1, as far as
 its history reaches, and needs `--retransmit`. `--count N` exits after N
 messages. `--quiet` prints one summary line a second in place of every
 message. It prints events and does not build books (W-62).
+
+The second form asks the venue's recovery service and exits, without
+listening to the feed. `--snapshot` prints every resting order of the
+stream, oldest first, and the sequence number to apply the feed from.
+`--replay-from N` prints messages N onward, `--count` of them (1000 if
+not given), as the feed carried them. A request the service refuses
+prints `refused:` and the reason, and the exit status is 1.
 
 ### planck-replay
 
@@ -413,5 +433,5 @@ See [benchmarks.md](benchmarks.md).
 
 Before putting this in front of anyone, read the Gateway, Feed, Journal and
 Programs sections of [weaknesses.md](weaknesses.md). In short: a login
-token sent in the clear, report recovery that does not reach back past a restart, no feed snapshots, an unprotected retransmit port, asynchronous
+token sent in the clear, report recovery that does not reach back past a restart, a feed client that does not yet use snapshots, an unprotected retransmit port, asynchronous
 durability, no clean shutdown for clients, and no monitoring beyond stdout.

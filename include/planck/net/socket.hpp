@@ -68,6 +68,11 @@ public:
     // port 0, where the kernel picks the port.
     [[nodiscard]] core::Status local_endpoint(Endpoint& out) const noexcept;
 
+    // How much unsent data the kernel will hold for this socket. That is
+    // how much memory a peer that stops reading can tie up. The kernel
+    // rounds it and has its own floor and ceiling.
+    [[nodiscard]] core::Status set_send_buffer(std::size_t bytes) noexcept;
+
 private:
     int fd_ = -1;
     bool stream_ = false;

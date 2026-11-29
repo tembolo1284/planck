@@ -32,6 +32,9 @@ Status validate(const PublisherConfig& config) noexcept {
     if (config.heartbeat_interval.raw() == 0) {
         return Status::InvalidArgument;
     }
+    if (!config.tee.empty() && config.tee.size() != config.shards.size()) {
+        return Status::InvalidArgument;
+    }
     return Status::Ok;
 }
 
@@ -80,6 +83,12 @@ Status Publisher::init(const PublisherConfig& config) noexcept {
                                                        config.multicast_ttl);
             !ok(status)) {
             return status;
+        }
+        if (!config.tee.empty()) {
+            if (config.tee[i] == nullptr || config.tee[i]->capacity() < 2) {
+                return Status::InvalidArgument;
+            }
+            stream.tee = config.tee[i];
         }
         stream.shard = shard;
         stream.history = history.data();
@@ -143,6 +152,10 @@ std::size_t Publisher::publish(Stream& stream) noexcept {
             // Keep it for retransmission first, then put it on the wire.
             stream.history[stream.next_sequence & history_mask_] = event;
             append(stream, event);
+            if (stream.tee != nullptr &&
+                !stream.tee->try_push(FeedRecord{stream.next_sequence, event, 0})) {
+                ++stats_.tee_dropped;
+            }
             ++stream.next_sequence;
         });
     if (packet_.count != 0) {

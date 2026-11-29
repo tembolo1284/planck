@@ -66,6 +66,7 @@ planck_add_test(planck_integration_tests LABEL integration SOURCES
     integration/feed_test.cpp
     integration/full_stack_test.cpp
     integration/journal_thread_test.cpp
+    integration/recovery_test.cpp
 )
 
 if(TARGET planckd)

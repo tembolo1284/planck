@@ -164,6 +164,7 @@ concept Message = std::is_trivially_copyable_v<T> && std::is_standard_layout_v<T
 // Static strings. "Unknown" for a value outside the enum.
 [[nodiscard]] std::string_view to_string(MsgType type) noexcept;
 [[nodiscard]] std::string_view to_string(RejectCode code) noexcept;
+[[nodiscard]] std::string_view to_string(RecoveryRejectReason reason) noexcept;
 
 }  // namespace planck::wire
 

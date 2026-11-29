@@ -152,6 +152,13 @@ IoResult Socket::send_to(std::span<const std::byte> buffer, Endpoint to) noexcep
     return io_result(sent, false);
 }
 
+Status Socket::set_send_buffer(std::size_t bytes) noexcept {
+    if (bytes == 0 || bytes > (std::size_t{1} << 30)) {
+        return Status::InvalidArgument;
+    }
+    return set_option(fd_, SOL_SOCKET, SO_SNDBUF, static_cast<int>(bytes));
+}
+
 Status Socket::local_endpoint(Endpoint& out) const noexcept {
     PLANCK_EXPECT(valid());
     sockaddr_in address{};

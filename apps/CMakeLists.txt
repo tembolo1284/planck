@@ -6,7 +6,7 @@ target_link_libraries(planck_apps_support PUBLIC planck::net)
 # The venue.
 add_executable(planckd planckd.cpp)
 target_link_libraries(planckd PRIVATE planck_apps_support planck::gateway planck::feed
-                                      planck::journal)
+                                      planck::journal planck::recovery)
 
 # An order entry client to type at or script.
 add_executable(planck-client planck_client.cpp)

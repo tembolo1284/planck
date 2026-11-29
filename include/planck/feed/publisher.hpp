@@ -11,6 +11,7 @@
 #include "planck/core/status.hpp"
 #include "planck/core/types.hpp"
 #include "planck/engine/shard.hpp"
+#include "planck/feed/tee.hpp"
 #include "planck/mem/arena.hpp"
 #include "planck/net/socket.hpp"
 #include "planck/sys/clock.hpp"
@@ -31,6 +32,11 @@ struct PublisherConfig {
     net::Endpoint retransmit_listen{net::kAnyAddress, 0};
     // Messages kept per stream for retransmission. Power of two.
     std::uint32_t history_messages = 1U << 16;
+
+    // Empty, or one ring per shard in the same order: a copy of everything
+    // published goes there, numbered, for whoever keeps the books for
+    // recovery. The publisher never waits for it. See tee_dropped.
+    std::span<Tee* const> tee{};
 
     // A quiet stream sends a heartbeat this often, so subscribers can tell
     // "nothing happened" from "I lost the feed".
@@ -60,6 +66,9 @@ struct PublisherStats {
     std::uint64_t retransmitted_messages = 0;
     // Requests for messages older than the history holds, or otherwise bad.
     std::uint64_t retransmit_refused = 0;
+    // Messages published that the tee had no room for. The feed is whole.
+    // The recovery service sees the gap and gives up on that stream.
+    std::uint64_t tee_dropped = 0;
 };
 
 // Turns each shard's market events into a public, sequenced UDP stream.
@@ -108,6 +117,7 @@ private:
         engine::Shard* shard = nullptr;
         net::Socket socket{};
         engine::MarketEvent* history = nullptr;
+        Tee* tee = nullptr;
         std::uint64_t next_sequence = 1;
         std::uint64_t last_send_tsc = 0;
         std::uint16_t stream_id = 0;

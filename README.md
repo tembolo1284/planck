@@ -22,7 +22,7 @@ on real hardware yet, and several product decisions are still open. Read
 | Compilers | GCC 13 or later, Clang 18 or later |
 | Platform | Linux on x86-64. AArch64 paths exist and are untested. |
 | Build | CMake 3.25 or later with Ninja, driven by `./build.sh` |
-| Tests | 400, in ten build configurations |
+| Tests | 422, in ten build configurations |
 | Size | about 7,700 lines of library, 7,900 of tests |
 
 ## Quick start
@@ -127,6 +127,9 @@ What the venue does today:
   once (S-33, S-34).
 - **Rebuilds itself.** With `--journal`, a restart replays every command
   and arrives at the same books and the same market data stream.
+- **Gives a late subscriber the books.** With `--recovery`, a subscriber
+  that has lost its place gets a snapshot and the messages it missed,
+  over TCP, from a thread nothing else waits for (S-38, S-39).
 - **Stops if it cannot record.** A venue whose journal fails shuts down
   instead of trading on unrecorded (S-37).
 - **Publishes market data** over UDP with gap recovery by retransmission.
@@ -141,10 +144,10 @@ read first, is [weaknesses.md](docs/weaknesses.md):
   of what clients were told. `planckd --durable` tells nobody anything
   until it is on disk, at the cost of one sync on every answer (S-36,
   W-70). What that costs on a real disk is not measured yet.
-- **The feed has no snapshots yet.** A subscriber that falls too far
-  behind cannot recover. What a snapshot is has been settled and built,
-  in C++ and in the Rust crate (S-38). The service that hands them out is
-  next (W-10, step 5b).
+- **The feed client does not recover by itself yet.** The venue gives
+  snapshots and replays over TCP (`planckd --recovery`, S-39), and the
+  Rust crate reads them. `feed::Receiver` does not ask for them: one that
+  falls too far behind still carries on with wrong books (W-10, step 5c).
 - **Reports held for a client do not survive a restart,** and only the
   last 1024 for each client are held at all (W-98, W-99).
 - **The login token is sent in the clear.** Order entry must run over a

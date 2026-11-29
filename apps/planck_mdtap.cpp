@@ -3,7 +3,10 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <algorithm>
+#include <array>
 #include <cstdio>
+#include <cstring>
 #include <span>
 #include <string_view>
 
@@ -38,6 +41,10 @@ constexpr char kUsage[] =
     "  --from-start               replay the stream from its first message.\n"
     "                             Needs --retransmit.\n"
     "  --count N                  exit after N messages            (run until Ctrl-C)\n"
+    "  --recovery ADDRESS:PORT    the venue's feed recovery service. With one of the\n"
+    "                             next two, ask it and exit, without listening:\n"
+    "  --snapshot                 print the stream's books as they stand\n"
+    "  --replay-from N            print messages N onward, --count of them (1000)\n"
     "  --quiet                    print one summary line a second, not every message\n";
 
 struct Tap {
@@ -112,6 +119,149 @@ void print_summary(const Tap& tap, const feed::ReceiverStats& stats) noexcept {
                 u64(stats.lost));
 }
 
+// ---- asking the recovery service ----
+
+constexpr std::uint64_t kAnswerWithinNs = 5'000'000'000;
+
+// Exactly out.size() bytes, or false: the service hung up or went quiet.
+[[nodiscard]] bool read_all(net::Socket& socket, std::span<std::byte> out) noexcept {
+    const std::uint64_t give_up = sys::monotonic_now().raw() + kAnswerWithinNs;
+    const timespec nap{.tv_sec = 0, .tv_nsec = 200'000};
+    std::size_t have = 0;
+    while (have < out.size()) {
+        const net::IoResult result = socket.receive(out.subspan(have));
+        if (ok(result.status)) {
+            have += result.bytes;
+        } else if (result.status != Status::WouldBlock || sys::monotonic_now().raw() > give_up) {
+            return false;
+        } else {
+            static_cast<void>(::nanosleep(&nap, nullptr));
+        }
+    }
+    return true;
+}
+
+template <typename T>
+[[nodiscard]] bool write_all(net::Socket& socket, const T& message) noexcept {
+    std::array<std::byte, sizeof(T)> bytes;
+    std::memcpy(bytes.data(), &message, sizeof(T));
+    const net::IoResult result = socket.send(bytes);
+    return ok(result.status) && result.bytes == bytes.size();
+}
+
+// One whole message off the connection. Its type is in the header.
+struct Answer {
+    std::array<std::byte, 64> bytes{};
+    wire::MsgHeader header{};
+    bool whole = false;
+
+    [[nodiscard]] std::span<const std::byte> span() const noexcept {
+        return {bytes.data(), header.length};
+    }
+};
+
+[[nodiscard]] Answer read_answer(net::Socket& socket) noexcept {
+    Answer answer;
+    if (!read_all(socket, std::span{answer.bytes}.first(sizeof(wire::MsgHeader)))) {
+        return answer;
+    }
+    std::memcpy(&answer.header, answer.bytes.data(), sizeof(answer.header));
+    if (answer.header.length < sizeof(wire::MsgHeader) ||
+        answer.header.length > answer.bytes.size() ||
+        answer.header.length != wire::message_size(answer.header.type)) {
+        return answer;
+    }
+    answer.whole = read_all(socket, std::span{answer.bytes}.subspan(
+                                        sizeof(wire::MsgHeader),
+                                        answer.header.length - sizeof(wire::MsgHeader)));
+    return answer;
+}
+
+// 0 if the answer began as hoped. Otherwise says why not and returns 1.
+[[nodiscard]] int began(const Answer& answer, wire::MsgType hoped) noexcept {
+    if (!answer.whole) {
+        std::fprintf(stderr, "planck-mdtap: the recovery service did not answer\n");
+        return 1;
+    }
+    if (answer.header.type == hoped) {
+        return 0;
+    }
+    wire::RecoveryRejected rejected;
+    if (ok(wire::decode(answer.span(), rejected))) {
+        const std::string_view reason = wire::to_string(rejected.reason);
+        std::printf("refused: %.*s\n", static_cast<int>(reason.size()), reason.data());
+    } else {
+        std::fprintf(stderr, "planck-mdtap: the recovery service sent something else\n");
+    }
+    return 1;
+}
+
+[[nodiscard]] int print_snapshot(net::Socket& socket, std::uint16_t stream) noexcept {
+    const auto u64 = [](std::uint64_t v) { return static_cast<unsigned long long>(v); };
+    wire::SnapshotRequest request;
+    request.stream_id = stream;
+    if (!write_all(socket, request)) {
+        return 1;
+    }
+    const Answer first = read_answer(socket);
+    if (const int status = began(first, wire::MsgType::SnapshotBegin); status != 0) {
+        return status;
+    }
+    wire::SnapshotBegin begin;
+    static_cast<void>(wire::decode(first.span(), begin));
+    std::printf("snapshot stream=%u last_sequence=%llu orders=%u\n", begin.stream_id,
+                u64(begin.last_sequence), begin.orders);
+    for (std::uint32_t i = 0; i < begin.orders; ++i) {
+        const Answer next = read_answer(socket);
+        wire::MdAddOrder m;
+        if (!next.whole || !ok(wire::decode(next.span(), m))) {
+            std::fprintf(stderr, "planck-mdtap: the snapshot stopped after %u orders\n", i);
+            return 1;
+        }
+        std::printf("resting symbol=%u %s qty=%u price=%d order_id=%llu time=%s\n", m.symbol_id,
+                    m.side == std::to_underlying(core::Side::Buy) ? "buy" : "sell", m.qty,
+                    m.price, u64(m.order_id), apps::format_time(m.timestamp).c_str());
+    }
+    const Answer last = read_answer(socket);
+    wire::SnapshotEnd end;
+    if (!last.whole || !ok(wire::decode(last.span(), end)) ||
+        end.last_sequence != begin.last_sequence || end.stream_id != begin.stream_id) {
+        std::fprintf(stderr, "planck-mdtap: the snapshot did not end as it began\n");
+        return 1;
+    }
+    std::printf("snapshot end: apply the feed from %llu\n", u64(begin.last_sequence + 1));
+    return 0;
+}
+
+[[nodiscard]] int print_replay(net::Socket& socket, std::uint16_t stream, std::uint64_t first,
+                               std::uint32_t count, Tap& tap) noexcept {
+    wire::ReplayRequest request;
+    request.stream_id = stream;
+    request.first_sequence = first;
+    request.count = count;
+    if (!write_all(socket, request)) {
+        return 1;
+    }
+    const Answer head = read_answer(socket);
+    if (const int status = began(head, wire::MsgType::ReplayBegin); status != 0) {
+        return status;
+    }
+    wire::ReplayBegin begin;
+    static_cast<void>(wire::decode(head.span(), begin));
+    std::printf("replay stream=%u first_sequence=%llu count=%u\n", begin.stream_id,
+                static_cast<unsigned long long>(begin.first_sequence), begin.count);
+    for (std::uint32_t i = 0; i < begin.count; ++i) {
+        const Answer next = read_answer(socket);
+        if (!next.whole) {
+            std::fprintf(stderr, "planck-mdtap: the replay stopped after %u messages\n", i);
+            return 1;
+        }
+        tap(begin.first_sequence + i, next.span());
+    }
+    std::printf("replay end\n");
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -126,13 +276,42 @@ int main(int argc, char** argv) {
     std::uint64_t count = 0;
     net::Endpoint listen{};
     net::Endpoint retransmit{};
+    net::Endpoint recovery{};
+    std::uint64_t replay_from = 0;
     Tap tap;
     tap.quiet = args.flag("--quiet");
     const bool from_start = args.flag("--from-start");
+    const bool snapshot = args.flag("--snapshot");
     if (!args.number<std::uint16_t>("--stream", stream, 0, core::kMaxShards - 1) ||
         !args.endpoint("--listen", listen) || !args.endpoint("--retransmit", retransmit) ||
+        !args.endpoint("--recovery", recovery) ||
+        !args.number<std::uint64_t>("--replay-from", replay_from, 1, UINT64_MAX) ||
         !args.number<std::uint64_t>("--count", count, 1, UINT64_MAX) || !args.finish()) {
         return 2;
+    }
+    if (snapshot || replay_from != 0) {
+        if (recovery.port == 0) {
+            std::fprintf(stderr, "--snapshot and --replay-from: need --recovery, which is "
+                                 "who to ask\n");
+            return 2;
+        }
+        net::Socket socket;
+        if (const Status status = net::tcp_connect(recovery, socket); !ok(status)) {
+            const std::string_view reason = core::to_string(status);
+            std::fprintf(stderr, "planck-mdtap: cannot reach the recovery service at %s: %.*s\n",
+                         apps::format_endpoint(recovery).c_str(),
+                         static_cast<int>(reason.size()), reason.data());
+            return 1;
+        }
+        int result = snapshot ? print_snapshot(socket, stream) : 0;
+        if (result == 0 && replay_from != 0) {
+            const std::uint64_t wanted = (count == 0) ? 1000 : count;
+            result = print_replay(socket, stream, replay_from,
+                                  static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                                      wanted, UINT32_MAX)),
+                                  tap);
+        }
+        return result;
     }
     if (listen.port == 0) {
         listen = net::Endpoint{apps::kDefaultFeedGroup,

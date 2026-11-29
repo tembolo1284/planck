@@ -59,6 +59,8 @@ order_port=$base
 quiet_feed_port=$((base + 1))   # stream 0: shard 0, which trades symbol 2
 feed_port=$((base + 2))         # stream 1: shard 1, which trades symbol 1
 retransmit_port=$((base + 3))
+# TCP, so it can share a number with a UDP port above.
+recovery_port=$((base + 1))
 
 # Only these three may log in, each with its own token.
 printf '# client token\n1 1001\n2 0x7d2   # 2002\n3 3003\n' > "$work/clients"
@@ -71,7 +73,8 @@ start_venue() {
     shift
     "$bin/planckd" --clients "$work/clients" --listen "127.0.0.1:$order_port" \
         --feed "127.0.0.1:$quiet_feed_port" \
-        --retransmit "127.0.0.1:$retransmit_port" --shards 2 --symbols 4 --orders 4096 \
+        --retransmit "127.0.0.1:$retransmit_port" --recovery "127.0.0.1:$recovery_port" \
+        --shards 2 --symbols 4 --orders 4096 \
         --huge off --journal "$work/journal" --heartbeat 400 --idle-timeout 2000 "$@" \
         > "$work/$log" 2>&1 &
     venue_pid=$!
@@ -82,6 +85,7 @@ expect venue.log '^journal in .*, synced within 10 ms$' "the journal's default s
 expect venue.log '^durable: no\. ' "a venue not asked to be durable says that it is"
 expect venue.log '^if the journal fails the venue stops$' "the venue does not say what a failed journal does"
 expect venue.log '^shard 1 replayed 0 commands$' "a first start found something to replay"
+expect venue.log "^feed recovery on 127.0.0.1:$recovery_port\$" "the venue has no recovery service"
 expect venue.log '^clients: 3 listed in ' "the venue did not read its clients file"
 expect venue.log '^clients: one heard nothing from for 2000 ms is disconnected$' \
     "the venue did not take its idle timeout"
@@ -135,6 +139,31 @@ timeout 20 "$bin/planck-mdtap" --stream 1 --listen "127.0.0.1:$feed_port" \
 expect late.log '^1 add symbol=1 sell qty=10 price=1000 ' "the replay is missing message 1"
 expect late.log '^4 delete symbol=1 ' "the replay is missing message 4"
 expect late.log '^summary messages=4 .* lost=0$' "the replay lost messages"
+
+# A subscriber that has lost its place asks the recovery service, over TCP,
+# for the books as they stand and for messages it missed. What is left of
+# the maker's order is all that rests on stream 1.
+timeout 20 "$bin/planck-mdtap" --stream 1 --recovery "127.0.0.1:$recovery_port" \
+    --snapshot --replay-from 2 --count 2 > "$work/recover.log" 2>&1 ||
+    fail "the recovery service did not answer"
+expect recover.log '^snapshot stream=1 last_sequence=4 orders=1$' "the snapshot is of the wrong moment"
+expect recover.log '^resting symbol=1 sell qty=6 price=1000 ' "the snapshot does not hold the open quantity"
+expect recover.log '^snapshot end: apply the feed from 5$' "the snapshot did not end"
+expect recover.log '^replay stream=1 first_sequence=2 count=2$' "the replay did not begin"
+expect recover.log '^2 trade symbol=1 qty=4 price=1000 ' "the replay is missing message 2"
+expect recover.log '^3 add symbol=1 buy qty=3 price=990 ' "the replay is missing message 3"
+if grep -q '^4 delete' "$work/recover.log"; then fail "the replay ran past what was asked"; fi
+expect recover.log '^replay end$' "the replay did not end"
+
+# What it cannot give, it refuses, and says why.
+timeout 20 "$bin/planck-mdtap" --stream 1 --recovery "127.0.0.1:$recovery_port" \
+    --replay-from 99 > "$work/notyet.log" 2>&1 && fail "a replay of the future was given"
+expect notyet.log '^refused: NotYet$' "a replay of the future got the wrong answer"
+timeout 20 "$bin/planck-mdtap" --stream 7 --recovery "127.0.0.1:$recovery_port" \
+    --snapshot > "$work/nostream.log" 2>&1 && fail "a snapshot of no stream was given"
+expect nostream.log '^refused: UnknownStream$' "an unknown stream got the wrong answer"
+"$bin/planck-mdtap" --snapshot > "$work/nowhere.log" 2>&1
+[ $? -eq 2 ] || fail "--snapshot with nobody to ask must be an error"
 
 # The taker has gone, so the order it left in symbol 2 is cancelled: stream 0
 # shows it arrive and then go, with nobody having asked.
@@ -200,6 +229,13 @@ expect venue2.log '^durable: nobody is told what a command did until it is on di
     "the venue did not say that it holds answers for the disk"
 expect venue2.log '^shard 1 replayed 7 commands$' "shard 1 was not rebuilt from its journal"
 expect venue2.log '^shard 0 replayed 3 commands$' "shard 0 was not rebuilt from its journal"
+
+# The recovery service was rebuilt with it: it heard the journal replayed
+# onto the feed, and then the venue cancel everything that rested.
+timeout 20 "$bin/planck-mdtap" --stream 1 --recovery "127.0.0.1:$recovery_port" \
+    --snapshot > "$work/recover2.log" 2>&1 || fail "no recovery service after a restart"
+expect recover2.log '^snapshot stream=1 last_sequence=5 orders=0$' \
+    "the recovery service was not rebuilt with the venue"
 
 # A client whose line goes dead. It logs in as client 2 and rests an order
 # in symbol 2, by hand, byte by byte, and then says nothing more: no logout,
@@ -319,6 +355,8 @@ expect venue2.log '^stopping$' "the venue did not notice the signal"
 expect venue2.log '^stats engine commands=24 accepted=7 rejected=2 trades=2 cancels=1 disconnect_cancels=4 resting=0 ' \
     "the venue's final counters are wrong"
 expect venue2.log '^stats feed messages=13 ' "the venue's feed counters are wrong"
+expect venue2.log '^stats recovery open=0 connections=1 refused=0 snapshots=1 made=1 .* messages=13 streams_lost=0 tee_dropped=0$' \
+    "the recovery service's counters are wrong"
 expect venue2.log '^stats journal records=14 .* discarded=0 failed=0$' \
     "the journal did not record the fourteen commands of the second life"
 # Every one of them was timed from the recorder taking it to its sync.
