@@ -228,6 +228,51 @@ TEST(Tcp, ASendBufferCanBeBounded) {
     EXPECT_LE(kept, 2 * (64 << 10));
 }
 
+TEST(Tcp, AConnectionCanBeBegunWithoutWaitingForIt) {
+    Socket listener;
+    ASSERT_EQ(tcp_listen({kLoopback, 0}, listener), Status::Ok);
+    Endpoint where;
+    ASSERT_EQ(listener.local_endpoint(where), Status::Ok);
+
+    Socket client;
+    EXPECT_EQ(client.connect_status(), Status::InvalidArgument) << "no socket yet";
+    ASSERT_EQ(tcp_connect_start(where, client), Status::Ok);
+    ASSERT_TRUE(eventually([&] { return client.connect_status() == Status::Ok; }));
+    Socket server;
+    Endpoint peer;
+    ASSERT_TRUE(eventually([&] { return tcp_accept(listener, server, peer) == Status::Ok; }));
+    const std::array<std::byte, 3> hello{std::byte{1}, std::byte{2}, std::byte{3}};
+    ASSERT_EQ(client.send(hello).status, Status::Ok);
+    std::array<std::byte, 8> heard{};
+    IoResult result;
+    ASSERT_TRUE(eventually([&] {
+        result = server.receive(heard);
+        return result.status == Status::Ok;
+    }));
+    EXPECT_EQ(result.bytes, 3U);
+}
+
+TEST(Tcp, AConnectionBegunToNobodySaysSo) {
+    Endpoint nowhere;
+    {
+        Socket once;
+        ASSERT_EQ(tcp_listen({kLoopback, 0}, once), Status::Ok);
+        ASSERT_EQ(once.local_endpoint(nowhere), Status::Ok);
+    }
+    Socket client;
+    const Status begun = tcp_connect_start(nowhere, client);
+    if (begun == Status::Ok) {
+        Status ended = Status::WouldBlock;
+        ASSERT_TRUE(eventually([&] {
+            ended = client.connect_status();
+            return ended != Status::WouldBlock;
+        }));
+        EXPECT_EQ(ended, Status::Closed);
+    } else {
+        EXPECT_EQ(begun, Status::Closed);
+    }
+}
+
 TEST(PollerTest, ReportsOnlySocketsWithData) {
     Socket first;
     Socket second;

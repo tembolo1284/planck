@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <random>
 #include <thread>
 #include <vector>
 
@@ -13,6 +14,8 @@
 #include "planck/engine/shard.hpp"
 #include "planck/feed/publisher.hpp"
 #include "planck/feed/receiver.hpp"
+#include "planck/recovery/book_image.hpp"
+#include "planck/recovery/service.hpp"
 #include "support/feed_auditor.hpp"
 #include "support/fixtures.hpp"
 #include "support/shard_harness.hpp"
@@ -194,6 +197,11 @@ TEST(PublisherConfigTest, RejectsBadConfigurations) {
               Status::InvalidArgument)
         << "waiting for the disk, on a shard that has none";
     EXPECT_EQ(init_with([](PublisherConfig& c) { c.heartbeat_interval = core::Nanos{0}; }),
+              Status::InvalidArgument);
+
+    EXPECT_EQ(init_with([](PublisherConfig& c) { c.retransmit_per_address = 0; }),
+              Status::InvalidArgument);
+    EXPECT_EQ(init_with([](PublisherConfig& c) { c.retransmit_per_second = 0; }),
               Status::InvalidArgument);
 
     Tee ready;
@@ -460,6 +468,7 @@ TEST_F(FeedTest, WithoutAPublisherToAskAGapIsLostAtOnce) {
     // hole was open, so they were discarded and are gone too.
     EXPECT_EQ(receiver.stats().lost, 20U);
     EXPECT_FALSE(receiver.recovering());
+    EXPECT_TRUE(receiver.stale()) << "with nowhere to recover from, the books stay wrong";
     EXPECT_EQ(receiver.next_sequence(), 31U);
     EXPECT_EQ(delivered.sequences.size(), 10U);
 
@@ -677,6 +686,539 @@ TEST_F(FeedTest, BooksRebuiltOverTheNetworkMatchTheEngine) {
     auditor.expect_matches(*shard_, test::kSymbols);
     RecordProperty("datagrams", static_cast<int>(publisher_->stats().datagrams));
     RecordProperty("gaps_recovered", static_cast<int>(receiver.stats().gaps));
+}
+
+// ---- what the retransmit port will do for strangers ----
+
+std::uint64_t g_feed_now = 0;
+std::uint64_t feed_clock() noexcept {
+    return g_feed_now;
+}
+
+class RetransmitLimitTest : public FeedTest {
+protected:
+    void SetUp() override {}
+
+    void start_limited(std::uint32_t per_address, std::uint32_t per_second) {
+        g_feed_now = 50'000'000'000;
+        PublisherConfig config;
+        config.retransmit_per_address = per_address;
+        config.retransmit_per_second = per_second;
+        config.clock = feed_clock;
+        start(config);
+        for (int batch = 0; batch < 20; ++batch) {
+            publish_adds(100);
+            static_cast<void>(captured());
+        }
+    }
+
+    // Ask for `count` messages from `first`, from a socket bound to
+    // `address`, and say how many came back.
+    std::uint32_t ask(std::uint32_t address, std::uint64_t first, std::uint16_t count) {
+        net::Socket asker;
+        EXPECT_EQ(net::udp_open_receiver({address, 0}, asker), Status::Ok);
+        const wire::PacketHeader request{
+            .sequence = first, .count = count, .stream_id = 2, .reserved = 0};
+        std::array<std::byte, sizeof(request)> bytes{};
+        std::memcpy(bytes.data(), &request, sizeof(request));
+        EXPECT_EQ(asker.send_to(bytes, server_).status, Status::Ok);
+        const std::uint64_t before = publisher_->stats().retransmit_requests;
+        for (int round = 0; round < 4000 && publisher_->stats().retransmit_requests == before;
+             ++round) {
+            static_cast<void>(publisher_->poll());
+            ::usleep(50);
+        }
+        std::uint32_t messages = 0;
+        std::array<std::byte, wire::kMaxDatagramSize> buffer{};
+        int quiet = 0;
+        while (quiet < 200) {
+            net::Endpoint from;
+            const net::IoResult reply = asker.receive_from(buffer, from);
+            if (reply.status != Status::Ok) {
+                ++quiet;
+                ::usleep(50);
+                continue;
+            }
+            wire::PacketHeader header;
+            std::memcpy(&header, buffer.data(), sizeof(header));
+            messages += header.count;
+        }
+        return messages;
+    }
+
+    static constexpr std::uint32_t kOther = net::kLoopback + 1;  // 127.0.0.2
+};
+
+TEST_F(RetransmitLimitTest, OneAddressIsResentOnlySoMuchASecond) {
+    start_limited(600, 100'000);
+    EXPECT_EQ(ask(net::kLoopback, 1, 512), 512U);
+    EXPECT_EQ(ask(net::kLoopback, 513, 512), 88U) << "what was left of its second";
+    EXPECT_EQ(ask(net::kLoopback, 601, 512), 0U);
+    EXPECT_EQ(publisher_->stats().retransmit_limited, 2U);
+    EXPECT_EQ(publisher_->stats().retransmitted_messages, 600U);
+
+    // Somebody else is not made to pay for it.
+    EXPECT_EQ(ask(kOther, 1, 512), 512U);
+
+    // Half a second earns half a second's worth, and a long silence earns
+    // one second's worth and no more.
+    g_feed_now += 500'000'000;
+    EXPECT_EQ(ask(net::kLoopback, 601, 512), 300U);
+    g_feed_now += 500'000'000;
+    EXPECT_EQ(ask(net::kLoopback, 901, 100), 100U) << "and leaves 200 unspent";
+    g_feed_now += 3'600'000'000'000;
+    EXPECT_EQ(ask(net::kLoopback, 1001, 512), 512U);
+    EXPECT_EQ(ask(net::kLoopback, 1513, 512), 88U) << "what was unspent was not hoarded";
+}
+
+TEST_F(RetransmitLimitTest, ThePortAsAWholeIsResentOnlySoMuchASecond) {
+    start_limited(100'000, 700);
+    EXPECT_EQ(ask(net::kLoopback, 1, 512), 512U);
+    EXPECT_EQ(ask(kOther, 1, 512), 188U) << "a second address does not get a second budget";
+    EXPECT_EQ(ask(net::kLoopback + 2, 1, 512), 0U);
+    EXPECT_EQ(publisher_->stats().retransmit_limited, 2U);
+    g_feed_now += 1'000'000'000;
+    EXPECT_EQ(ask(net::kLoopback + 2, 1, 512), 512U);
+}
+
+TEST_F(RetransmitLimitTest, ManyAddressesDoNotWearTheLimitOut) {
+    // More addresses than the publisher keeps count of, each asking once
+    // and then again: the port's own budget is what holds.
+    start_limited(512, 5000);
+    std::uint32_t resent = 0;
+    for (std::uint32_t i = 0; i < 100; ++i) {
+        resent += ask(net::kLoopback + 10 + i, 1, 512);
+    }
+    EXPECT_EQ(resent, 5000U);
+}
+
+// ---- a receiver with a recovery service to turn to ----
+
+// Books kept the way a real subscriber would keep them: thrown away at a
+// SnapshotBegin, rebuilt from what follows, kept up from the feed.
+struct Books {
+    recovery::BookImage image;
+    std::vector<std::uint64_t> feed_sequences;
+    std::uint64_t snapshots = 0;
+    std::uint64_t misfits = 0;
+    bool in_snapshot = false;
+
+    Books() { EXPECT_EQ(image.init(8192), Status::Ok); }
+
+    void operator()(std::uint64_t sequence, std::span<const std::byte> message) noexcept {
+        const wire::Frame frame = wire::next_frame(message);
+        wire::MdAddOrder order;
+        if (frame.type == wire::MsgType::SnapshotBegin) {
+            image.reset(sequence);
+            in_snapshot = true;
+            ++snapshots;
+        } else if (frame.type == wire::MsgType::SnapshotEnd) {
+            in_snapshot = false;
+        } else if (in_snapshot) {
+            misfits += (wire::decode(message, order) == Status::Ok &&
+                        image.restore(order) == Status::Ok)
+                           ? 0U
+                           : 1U;
+        } else {
+            misfits += (image.apply(sequence, message) == Status::Ok) ? 0U : 1U;
+            feed_sequences.push_back(sequence);
+        }
+    }
+
+    [[nodiscard]] std::vector<std::byte> snapshot() const {
+        std::vector<std::byte> out(recovery::BookImage::snapshot_bytes(image.orders()));
+        EXPECT_EQ(image.snapshot(2, out), out.size());
+        return out;
+    }
+};
+
+class FeedRecoveryTest : public FeedTest {
+protected:
+    void SetUp() override {}
+
+    void start_venue(recovery::ServiceConfig service = {}, PublisherConfig publisher = {}) {
+        streams_ = {recovery::StreamConfig{2, 8192}};
+        service.streams = streams_;
+        service.listen = {net::kLoopback, 0};
+        service_ = std::make_unique<recovery::Service>();
+        ASSERT_EQ(service_->init(service), Status::Ok);
+        ASSERT_EQ(service_->local_endpoint(recovery_), Status::Ok);
+        tees_ = {service_->tee(0)};
+        publisher.tee = tees_;
+        start(publisher);
+    }
+
+    // Publish, and give the test the datagrams. The service hears them too,
+    // and so does `truth_`, which is what a subscriber that missed nothing
+    // would hold.
+    std::vector<std::vector<std::byte>> publish(std::uint32_t adds) {
+        publish_adds(adds);
+        while (service_ && service_->poll() != 0) {
+        }
+        auto datagrams = captured();
+        for (const auto& datagram : datagrams) {
+            const wire::PacketHeader header = header_of(datagram);
+            std::size_t offset = sizeof(header);
+            for (std::uint16_t i = 0; i < header.count; ++i) {
+                const wire::Frame frame =
+                    wire::next_frame(std::span<const std::byte>{datagram}.subspan(offset));
+                EXPECT_EQ(truth_.image.apply(header.sequence + i, frame.bytes), Status::Ok);
+                offset += frame.bytes.size();
+            }
+        }
+        return datagrams;
+    }
+
+    void init(Receiver& receiver, bool from_start, bool with_retransmit,
+              net::Endpoint recovery_server) {
+        ReceiverConfig config;
+        config.listen = {net::kLoopback, 0};
+        config.stream_id = 2;
+        config.from_start = from_start;
+        config.recovery_server = recovery_server;
+        if (with_retransmit) {
+            config.retransmit_server = server_;
+        }
+        ASSERT_EQ(receiver.init(config), Status::Ok);
+    }
+
+    // Let everyone talk until the receiver is whole and has everything
+    // published, or five seconds pass.
+    void converse(Receiver& receiver, Books& books) {
+        const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        const auto done = [&] {
+            return !receiver.stale() && !receiver.recovering() &&
+                   receiver.next_sequence() == publisher_->next_sequence(0);
+        };
+        while (!done() && std::chrono::steady_clock::now() < give_up) {
+            static_cast<void>(receiver.poll(books));
+            static_cast<void>(publisher_->poll());
+            static_cast<void>(service_->poll());
+            ::usleep(20);
+        }
+    }
+    void talk_for(Receiver& receiver, Books& books, std::chrono::milliseconds how_long) {
+        const auto until = std::chrono::steady_clock::now() + how_long;
+        while (std::chrono::steady_clock::now() < until) {
+            static_cast<void>(receiver.poll(books));
+            static_cast<void>(publisher_->poll());
+            static_cast<void>(service_->poll());
+            ::usleep(50);
+        }
+    }
+
+    static bool in_order(const std::vector<std::uint64_t>& sequences) {
+        for (std::size_t i = 1; i < sequences.size(); ++i) {
+            if (sequences[i] <= sequences[i - 1]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    std::array<recovery::StreamConfig, 1> streams_{};
+    std::array<Tee*, 1> tees_{};
+    std::unique_ptr<recovery::Service> service_;
+    net::Endpoint recovery_{};
+    Books truth_;
+};
+
+TEST_F(FeedRecoveryTest, ALateReceiverBeginsWithTheBooks) {
+    start_venue();
+    static_cast<void>(publish(300));
+
+    Receiver receiver;
+    init(receiver, false, true, recovery_);
+    Books books;
+    EXPECT_TRUE(receiver.stale()) << "it has no books yet, and should say so";
+    converse(receiver, books);
+
+    ASSERT_FALSE(receiver.stale());
+    EXPECT_EQ(receiver.next_sequence(), 301U);
+    EXPECT_EQ(books.snapshots, 1U);
+    EXPECT_EQ(books.image.orders(), 300U);
+    EXPECT_TRUE(books.feed_sequences.empty()) << "nothing of the feed was needed yet";
+    EXPECT_EQ(books.snapshot(), truth_.snapshot());
+    EXPECT_EQ(receiver.stats().snapshots, 1U);
+    EXPECT_EQ(receiver.stats().stale_periods, 1U);
+    EXPECT_EQ(receiver.stats().replays, 0U);
+    EXPECT_EQ(receiver.stats().recovery_failures, 0U);
+
+    // And from there it is an ordinary subscriber.
+    for (const auto& datagram : publish(40)) {
+        static_cast<void>(receiver.ingest(datagram, books));
+    }
+    EXPECT_EQ(books.feed_sequences.size(), 40U);
+    EXPECT_EQ(books.feed_sequences.front(), 301U);
+    EXPECT_EQ(books.snapshot(), truth_.snapshot());
+    EXPECT_EQ(books.misfits, 0U);
+    EXPECT_EQ(receiver.stats().lost, 0U);
+    EXPECT_EQ(service_->connections(), 0U) << "it hung up when it was whole";
+}
+
+TEST_F(FeedRecoveryTest, TheLiveStreamIsHeldBackUntilTheBooksAreIn) {
+    start_venue();
+    static_cast<void>(publish(50));
+    Receiver receiver;
+    init(receiver, false, true, recovery_);
+    Books books;
+    // The feed arrives before the snapshot has been asked for.
+    for (const auto& datagram : publish(30)) {
+        EXPECT_EQ(receiver.ingest(datagram, books), 0U);
+    }
+    EXPECT_TRUE(books.feed_sequences.empty());
+    converse(receiver, books);
+    ASSERT_FALSE(receiver.stale());
+    EXPECT_EQ(receiver.next_sequence(), 81U);
+    EXPECT_EQ(books.snapshot(), truth_.snapshot());
+    EXPECT_EQ(books.misfits, 0U);
+}
+
+TEST_F(FeedRecoveryTest, ABigGapIsFetchedFromTheServiceNotSkipped) {
+    start_venue();
+    Receiver receiver;
+    init(receiver, true, true, recovery_);
+    Books books;
+    for (const auto& datagram : publish(100)) {
+        static_cast<void>(receiver.ingest(datagram, books));
+    }
+    ASSERT_EQ(books.feed_sequences.size(), 100U);
+
+    static_cast<void>(publish(2000));  // none of it reaches the receiver
+    for (const auto& datagram : publish(10)) {
+        EXPECT_EQ(receiver.ingest(datagram, books), 0U);
+    }
+    static_cast<void>(receiver.poll(books));
+    EXPECT_TRUE(receiver.stale()) << "2000 messages behind and not saying so";
+    EXPECT_EQ(receiver.stats().requests, 0U) << "too big for the retransmit port: not asked";
+
+    converse(receiver, books);
+    ASSERT_FALSE(receiver.stale());
+    EXPECT_EQ(books.feed_sequences.size(), 2110U);
+    EXPECT_TRUE(in_order(books.feed_sequences));
+    EXPECT_EQ(books.snapshots, 0U) << "the messages were still held, so no snapshot was needed";
+    EXPECT_EQ(books.snapshot(), truth_.snapshot());
+    EXPECT_EQ(books.misfits, 0U);
+    EXPECT_EQ(receiver.stats().lost, 0U);
+    EXPECT_EQ(receiver.stats().replayed, 2010U);
+    EXPECT_EQ(receiver.stats().stale_periods, 1U);
+    EXPECT_EQ(receiver.stats().recovery_failures, 0U);
+}
+
+TEST_F(FeedRecoveryTest, AGapTooOldToReplayIsMadeGoodWithASnapshot) {
+    recovery::ServiceConfig service;
+    service.history_messages = 1024;
+    service.max_replay_messages = 1024;
+    start_venue(service);
+    Receiver receiver;
+    init(receiver, true, true, recovery_);
+    Books books;
+    for (const auto& datagram : publish(100)) {
+        static_cast<void>(receiver.ingest(datagram, books));
+    }
+    static_cast<void>(publish(2000));
+    for (const auto& datagram : publish(10)) {
+        static_cast<void>(receiver.ingest(datagram, books));
+    }
+    converse(receiver, books);
+
+    ASSERT_FALSE(receiver.stale());
+    EXPECT_EQ(books.snapshots, 1U);
+    EXPECT_EQ(receiver.next_sequence(), 2111U);
+    EXPECT_EQ(books.snapshot(), truth_.snapshot());
+    EXPECT_EQ(books.misfits, 0U);
+    EXPECT_EQ(receiver.stats().lost, 0U);
+    const auto too_old = std::to_underlying(wire::RecoveryRejectReason::TooOld);
+    EXPECT_EQ(service_->stats().rejected[too_old], 1U);
+    EXPECT_TRUE(in_order(books.feed_sequences));
+}
+
+TEST_F(FeedRecoveryTest, ASmallGapStillGoesToTheRetransmitPort) {
+    start_venue();
+    Receiver receiver;
+    init(receiver, true, true, recovery_);
+    Books books;
+    const auto first = publish(10);
+    const auto second = publish(10);
+    const auto third = publish(10);
+    static_cast<void>(receiver.ingest(first[0], books));
+    static_cast<void>(receiver.ingest(third[0], books));
+    converse(receiver, books);
+
+    EXPECT_EQ(books.feed_sequences.size(), 30U);
+    EXPECT_EQ(receiver.stats().stale_periods, 0U);
+    EXPECT_GT(receiver.stats().requests, 0U);
+    EXPECT_EQ(service_->stats().connections, 0U);
+    EXPECT_EQ(books.snapshot(), truth_.snapshot());
+}
+
+TEST_F(FeedRecoveryTest, WithNoRetransmitPortEvenASmallGapGoesToTheService) {
+    start_venue();
+    Receiver receiver;
+    init(receiver, true, false, recovery_);
+    Books books;
+    const auto first = publish(10);
+    const auto second = publish(10);
+    const auto third = publish(10);
+    static_cast<void>(receiver.ingest(first[0], books));
+    static_cast<void>(receiver.ingest(third[0], books));
+    converse(receiver, books);
+
+    ASSERT_FALSE(receiver.stale());
+    EXPECT_EQ(books.feed_sequences.size(), 30U);
+    EXPECT_TRUE(in_order(books.feed_sequences));
+    EXPECT_EQ(receiver.stats().requests, 0U);
+    EXPECT_EQ(receiver.stats().replayed, 20U);
+    EXPECT_EQ(receiver.stats().lost, 0U);
+    EXPECT_EQ(books.snapshot(), truth_.snapshot());
+}
+
+TEST_F(FeedRecoveryTest, AReplayTheServiceCallsTooManyOrTooOftenStillArrives) {
+    recovery::ServiceConfig service;
+    service.history_messages = 4096;
+    service.max_replay_messages = 4096;
+    service.requests_per_second = 2;
+    start_venue(service);
+    Receiver receiver;
+    init(receiver, true, false, recovery_);
+    Books books;
+    for (const auto& datagram : publish(100)) {
+        static_cast<void>(receiver.ingest(datagram, books));
+    }
+    static_cast<void>(publish(900));
+    for (const auto& datagram : publish(10)) {
+        static_cast<void>(receiver.ingest(datagram, books));
+    }
+    converse(receiver, books);
+
+    // It asked for 16384, then 8192, then 4096. The third request was one
+    // more than a connection may make in a second, so it waited its turn.
+    ASSERT_FALSE(receiver.stale());
+    const auto& rejected = service_->stats().rejected;
+    EXPECT_EQ(rejected[std::to_underlying(wire::RecoveryRejectReason::TooMany)], 2U);
+    EXPECT_GE(rejected[std::to_underlying(wire::RecoveryRejectReason::Busy)], 1U);
+    EXPECT_EQ(books.feed_sequences.size(), 1010U);
+    EXPECT_TRUE(in_order(books.feed_sequences));
+    EXPECT_EQ(receiver.stats().recovery_failures, 0U) << "being told to wait is not a failure";
+    EXPECT_EQ(receiver.stats().lost, 0U);
+    EXPECT_EQ(books.snapshot(), truth_.snapshot());
+}
+
+TEST_F(FeedRecoveryTest, WithNoServiceThereTheReceiverStaysStaleAndKeepsTrying) {
+    start_venue();
+    // An address nothing listens on.
+    net::Endpoint nowhere;
+    {
+        net::Socket once;
+        ASSERT_EQ(net::tcp_listen({net::kLoopback, 0}, once), Status::Ok);
+        ASSERT_EQ(once.local_endpoint(nowhere), Status::Ok);
+    }
+    Receiver receiver;
+    init(receiver, false, true, nowhere);
+    Books books;
+    for (const auto& datagram : publish(20)) {
+        static_cast<void>(receiver.ingest(datagram, books));
+    }
+    talk_for(receiver, books, std::chrono::milliseconds(700));
+
+    EXPECT_TRUE(receiver.stale());
+    EXPECT_GE(receiver.stats().recovery_failures, 2U) << "it should try again, not once";
+    EXPECT_LE(receiver.stats().recovery_failures, 4U) << "and not in a tight loop";
+    EXPECT_TRUE(books.feed_sequences.empty()) << "it delivered a stream it cannot vouch for";
+    EXPECT_EQ(books.snapshots, 0U);
+    EXPECT_EQ(receiver.stats().lost, 0U);
+}
+
+TEST_F(FeedRecoveryTest, AServiceThatHasLostTheStreamLeavesTheReceiverStale) {
+    recovery::ServiceConfig service;
+    service.tee_capacity = 64;
+    streams_ = {recovery::StreamConfig{2, 8192}};
+    service.streams = streams_;
+    service.listen = {net::kLoopback, 0};
+    service_ = std::make_unique<recovery::Service>();
+    ASSERT_EQ(service_->init(service), Status::Ok);
+    ASSERT_EQ(service_->local_endpoint(recovery_), Status::Ok);
+    tees_ = {service_->tee(0)};
+    PublisherConfig publisher;
+    publisher.tee = tees_;
+    start(publisher);
+    publish_adds(200);  // the service is not run, and its ring holds 64
+    static_cast<void>(captured());
+    while (service_->poll() != 0) {
+    }
+    publish_adds(1);
+    static_cast<void>(captured());
+    while (service_->poll() != 0) {
+    }
+    ASSERT_TRUE(service_->lost(0));
+
+    Receiver receiver;
+    init(receiver, false, true, recovery_);
+    Books books;
+    talk_for(receiver, books, std::chrono::milliseconds(300));
+    EXPECT_TRUE(receiver.stale());
+    EXPECT_GE(receiver.stats().recovery_failures, 1U);
+    EXPECT_LE(receiver.stats().recovery_failures, 2U) << "waiting does not cure this: ask rarely";
+    EXPECT_EQ(books.snapshots, 0U);
+    const auto not_ready = std::to_underlying(wire::RecoveryRejectReason::NotReady);
+    EXPECT_GE(service_->stats().rejected[not_ready], 1U);
+}
+
+// The promise of step 5, with the network at its worst: datagrams dropped
+// one in five, and twice nothing at all for a long while. Whatever
+// happens, the subscriber's books end as the venue's, and it never claimed
+// to be whole when it was not.
+TEST_F(FeedRecoveryTest, WhateverTheNetworkLosesTheBooksEndRight) {
+    recovery::ServiceConfig service;
+    service.history_messages = 1024;
+    service.max_replay_messages = 1024;
+    service.requests_per_second = 10'000;
+    service.snapshot_interval = core::Nanos{1};
+    start_venue(service);
+    Receiver receiver;
+    init(receiver, false, true, recovery_);
+    Books books;
+    std::mt19937_64 rng{7};
+    int blackout = 0;
+    std::uint64_t dropped = 0;
+    for (int round = 0; round < 40 && !HasFailure(); ++round) {
+        // One silence longer than the service's history, which takes a
+        // snapshot to get over, and one shorter, which a replay covers.
+        blackout = (round == 10) ? 9 : (round == 28) ? 5 : blackout;
+        const std::uint32_t adds =
+            (blackout != 0) ? 150 : 1 + static_cast<std::uint32_t>(rng() % 40);
+        for (const auto& datagram : publish(adds)) {
+            if (blackout != 0 || rng() % 5 == 0) {
+                ++dropped;
+                continue;
+            }
+            static_cast<void>(receiver.ingest(datagram, books));
+        }
+        blackout -= (blackout != 0) ? 1 : 0;
+        talk_for(receiver, books, std::chrono::milliseconds(2));
+        if (!receiver.stale() && !receiver.recovering()) {
+            // Whenever it says it is whole, its books are the venue's as of
+            // the last message it was given.
+            ASSERT_EQ(books.misfits, 0U);
+        }
+    }
+    // One last datagram gets through, so it knows how far the stream went.
+    for (const auto& datagram : publish(1)) {
+        static_cast<void>(receiver.ingest(datagram, books));
+    }
+    converse(receiver, books);
+
+    ASSERT_GT(dropped, 20U);
+    ASSERT_FALSE(receiver.stale());
+    EXPECT_EQ(receiver.next_sequence(), publisher_->next_sequence(0));
+    EXPECT_EQ(books.snapshot(), truth_.snapshot());
+    EXPECT_EQ(books.misfits, 0U);
+    EXPECT_EQ(receiver.stats().lost, 0U);
+    EXPECT_TRUE(in_order(books.feed_sequences));
+    EXPECT_GT(receiver.stats().stale_periods, 1U) << "nothing was bad enough to need the service";
+    EXPECT_GT(books.snapshots, 1U) << "no gap outran the history, so snapshots were not tried";
+    EXPECT_GT(receiver.stats().replayed, 0U);
+    EXPECT_GT(receiver.stats().requests, 0U);
 }
 
 TEST(FeedMulticast, RealGroupOnThisHost) {

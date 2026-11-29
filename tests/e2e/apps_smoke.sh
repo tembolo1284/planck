@@ -19,9 +19,10 @@ work="$(mktemp -d)"
 venue_pid=""
 maker_pid=""
 tap_pid=""
+joiner_pid=""
 
 cleanup() {
-    for pid in "$tap_pid" "$maker_pid" "$venue_pid"; do
+    for pid in "$tap_pid" "$joiner_pid" "$maker_pid" "$venue_pid"; do
         [ -n "$pid" ] && kill "$pid" 2>/dev/null
     done
     wait 2>/dev/null
@@ -129,7 +130,7 @@ expect tap.log '^1 add symbol=1 sell qty=10 price=1000 ' "feed message 1 is wron
 expect tap.log '^2 trade symbol=1 qty=4 price=1000 ' "feed message 2 is wrong"
 expect tap.log '^3 add symbol=1 buy qty=3 price=990 ' "feed message 3 is wrong"
 expect tap.log '^4 delete symbol=1 ' "feed message 4 is wrong"
-expect tap.log '^summary messages=4 .* lost=0$' "the live subscriber lost messages"
+expect tap.log '^summary messages=4 .* lost=0 ' "the live subscriber lost messages"
 
 # A subscriber that arrives after it all happened replays it from the venue.
 # It learns that it is behind from the stream's next heartbeat.
@@ -138,7 +139,7 @@ timeout 20 "$bin/planck-mdtap" --stream 1 --listen "127.0.0.1:$feed_port" \
     > "$work/late.log" 2>&1 || fail "the late subscriber did not finish"
 expect late.log '^1 add symbol=1 sell qty=10 price=1000 ' "the replay is missing message 1"
 expect late.log '^4 delete symbol=1 ' "the replay is missing message 4"
-expect late.log '^summary messages=4 .* lost=0$' "the replay lost messages"
+expect late.log '^summary messages=4 .* lost=0 ' "the replay lost messages"
 
 # A subscriber that has lost its place asks the recovery service, over TCP,
 # for the books as they stand and for messages it missed. What is left of
@@ -164,6 +165,19 @@ timeout 20 "$bin/planck-mdtap" --stream 7 --recovery "127.0.0.1:$recovery_port" 
 expect nostream.log '^refused: UnknownStream$' "an unknown stream got the wrong answer"
 "$bin/planck-mdtap" --snapshot > "$work/nowhere.log" 2>&1
 [ $? -eq 2 ] || fail "--snapshot with nobody to ask must be an error"
+
+# A subscriber that joins now, told where the recovery service is, begins
+# with the books and not with whatever message happens to come next.
+"$bin/planck-mdtap" --stream 1 --listen "127.0.0.1:$feed_port" \
+    --recovery "127.0.0.1:$recovery_port" > "$work/joiner.log" 2>&1 &
+joiner_pid=$!
+wait_for joiner.log '^WHOLE: in step with the stream from message 5$'
+kill "$joiner_pid" 2>/dev/null
+wait "$joiner_pid" 2>/dev/null
+joiner_pid=""
+expect joiner.log '^STALE: ' "a late subscriber did not say its books were not ready"
+expect joiner.log '^snapshot stream=1 last_sequence=4 orders=1$' "a late subscriber got no snapshot"
+expect joiner.log '^resting symbol=1 sell qty=6 price=1000 ' "a late subscriber's books are wrong"
 
 # The taker has gone, so the order it left in symbol 2 is cancelled: stream 0
 # shows it arrive and then go, with nobody having asked.

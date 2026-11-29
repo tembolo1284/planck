@@ -250,7 +250,7 @@ struct PublisherRuntime {
     std::thread thread;
     net::Endpoint endpoint{};
     Counter messages, datagrams, heartbeats, send_failures, retransmit_requests,
-        retransmitted_messages, retransmit_refused, tee_dropped;
+        retransmitted_messages, retransmit_refused, retransmit_limited, tee_dropped;
 
     void publish_stats() noexcept {
         const feed::PublisherStats& s = publisher.stats();
@@ -261,6 +261,7 @@ struct PublisherRuntime {
         retransmit_requests.set(s.retransmit_requests);
         retransmitted_messages.set(s.retransmitted_messages);
         retransmit_refused.set(s.retransmit_refused);
+        retransmit_limited.set(s.retransmit_limited);
         tee_dropped.set(s.tee_dropped);
     }
 };
@@ -650,14 +651,15 @@ void print_stats(const Venue& venue, std::uint32_t shards) noexcept {
                 static_cast<unsigned long long>(g.duplicate_orders.get()),
                 static_cast<unsigned long long>(g.durable_waits.get()));
     std::printf("stats feed messages=%llu datagrams=%llu heartbeats=%llu send_failures=%llu "
-                "retransmit_requests=%llu retransmitted=%llu refused=%llu\n",
+                "retransmit_requests=%llu retransmitted=%llu refused=%llu limited=%llu\n",
                 static_cast<unsigned long long>(p.messages.get()),
                 static_cast<unsigned long long>(p.datagrams.get()),
                 static_cast<unsigned long long>(p.heartbeats.get()),
                 static_cast<unsigned long long>(p.send_failures.get()),
                 static_cast<unsigned long long>(p.retransmit_requests.get()),
                 static_cast<unsigned long long>(p.retransmitted_messages.get()),
-                static_cast<unsigned long long>(p.retransmit_refused.get()));
+                static_cast<unsigned long long>(p.retransmit_refused.get()),
+                static_cast<unsigned long long>(p.retransmit_limited.get()));
     const RecoveryRuntime& r = venue.recovery;
     if (r.life.state.load() == State::Running) {
         std::printf("stats recovery open=%llu connections=%llu refused=%llu snapshots=%llu "

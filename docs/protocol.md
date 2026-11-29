@@ -415,7 +415,16 @@ request came from. It answers nothing if the range is older than its
 history (65,536 messages per stream by default) or not yet published. Ask
 again for the rest. `feed::Receiver` is a complete implementation.
 
-The retransmit port has no rate limit and answers anyone (W-11).
+**The retransmit port is for small gaps, and rationed.** A request names
+its own return address and nothing proves it, so the venue limits what it
+will send: 8,192 messages a second to any one address and 65,536 a second
+in all (S-40). Past either, a request is answered in part or not at all,
+with no message to say so. A subscriber that gets nothing back should stop
+asking and turn to the recovery service below. `feed::Receiver` gives up
+after 100 unanswered requests and does exactly that.
+
+For a gap of more than 512 messages, do not use this port at all. Ask the
+recovery service.
 
 ## Market data recovery (TCP)
 
@@ -460,6 +469,42 @@ numbered `last_sequence` and before the next.
 **Until you have a snapshot and are applying the feed after it with no
 gap, your book is stale.** Say so to whatever uses it. A book that is
 quietly wrong is the failure this exists to prevent.
+
+### How a subscriber recovers
+
+What `feed::Receiver` does, and what any other subscriber should do. The
+rule that matters: **once you know you have missed something you cannot
+get back at once, stop applying the live feed, and say you are stale.**
+
+1. **Starting.** Listen to the feed, and apply none of it yet. Only note
+   the highest sequence number you have seen. Connect to the recovery
+   service and send a `SnapshotRequest`.
+2. **A snapshot arrives.** At `SnapshotBegin`, throw your books away.
+   Apply each `MdAddOrder`. At a `SnapshotEnd` that matches, your books
+   are those of the stream after `last_sequence`. The next message you
+   want is `last_sequence + 1`.
+3. **Catching up.** If the feed has got further than that, send a
+   `ReplayRequest` from the message you want. Apply what comes. Repeat
+   until you are within 512 messages of the feed, then hang up, and let
+   the retransmit port fill the rest, or keep asking the service if you
+   have no retransmit port.
+4. **Whole.** You are no longer stale. Apply the live feed in sequence.
+5. **A gap.** Up to 512 messages: ask the retransmit port. More than
+   that, or no answer after a fair number of tries: you are stale again.
+   Go to step 3, with a `ReplayRequest` from the first message you miss.
+6. **`TooOld`** to that request means the messages are gone. Send a
+   `SnapshotRequest` on the same connection and go to step 2.
+7. **`TooMany`**: halve the count and ask again. **`Busy`** or
+   **`NotYet`**: keep the connection and ask again in 20 ms or so.
+8. **Anything else** (the service cannot be reached, goes quiet for 5
+   seconds, sends something that does not parse, or says `NotReady`):
+   hang up, stay stale, and try again in a quarter of a second, or a
+   second after `NotReady`. Do not go back to the live feed.
+
+A subscriber with no recovery service to turn to has one honest option
+when a gap cannot be filled: carry on from the live feed and treat its
+books as wrong from then on. `feed::Receiver` does that, counts the
+messages in `stats().lost`, and reports `stale()` for ever after.
 
 ### What the service will and will not do
 

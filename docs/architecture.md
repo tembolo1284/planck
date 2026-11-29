@@ -346,7 +346,25 @@ strictly in sequence. On a gap it stops, asks for a resend from the first
 missing message, and discards anything newer until the hole is filled
 (go-back-N, D-04). After 100 unanswered requests, 2 ms apart, it declares
 the gap lost and carries on, and `stats().lost` going up means its books
-are no longer complete (W-10).
+are no longer complete. From then on `stale()` is true.
+
+Given a recovery service (`ReceiverConfig::recovery_server`) it never does
+that (S-40). It begins stale, with a snapshot, and a gap of more than 512
+messages, or one the retransmit port will not fill, makes it stale again.
+While stale it delivers nothing from the live stream and only notes how
+far the stream has got. It connects to the service without blocking, asks
+for a replay from the first message it misses, falls back to a snapshot if
+that is `TooOld`, and keeps asking until it is within reach of the live
+stream. A snapshot is handed to the same handler as the feed: a
+`SnapshotBegin`, the resting orders as `MdAddOrder`, a `SnapshotEnd`. A
+handler that keeps books clears them at `SnapshotBegin` and needs to know
+nothing else. If the service cannot be reached or will not help, the
+receiver stays stale and tries again. It does not go back to guessing.
+
+**The retransmit port is rationed** (S-40): a budget of messages a second
+for each address, kept for the 64 addresses heard from most recently, and
+one for the port as a whole. The second is the one that holds against
+somebody who writes a different return address on every request.
 
 ### perf (`include/planck/perf/histogram.hpp`)
 

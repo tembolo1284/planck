@@ -33,6 +33,15 @@ struct PublisherConfig {
     // Messages kept per stream for retransmission. Power of two.
     std::uint32_t history_messages = 1U << 16;
 
+    // ---- what the retransmit port will do for strangers (S-40) ----
+    // A request names its own return address and nothing proves it, so
+    // this port can be made to send to anyone. These bound how much.
+    // Messages resent in a second: to one address, and in all.
+    std::uint32_t retransmit_per_address = 8192;
+    std::uint32_t retransmit_per_second = 65536;
+    // Null: the system's monotonic clock, in nanoseconds. Tests set it.
+    std::uint64_t (*clock)() noexcept = nullptr;
+
     // Empty, or one ring per shard in the same order: a copy of everything
     // published goes there, numbered, for whoever keeps the books for
     // recovery. The publisher never waits for it. See tee_dropped.
@@ -66,6 +75,9 @@ struct PublisherStats {
     std::uint64_t retransmitted_messages = 0;
     // Requests for messages older than the history holds, or otherwise bad.
     std::uint64_t retransmit_refused = 0;
+    // Requests not answered, or answered in part, because the address or
+    // the port as a whole had used up what it may have this second.
+    std::uint64_t retransmit_limited = 0;
     // Messages published that the tee had no room for. The feed is whole.
     // The recovery service sees the gap and gives up on that stream.
     std::uint64_t tee_dropped = 0;
@@ -131,6 +143,16 @@ private:
         std::uint16_t count = 0;
     };
 
+    // What one address, or everyone, may still be resent. Filled at a
+    // steady rate up to one second's worth.
+    struct Budget {
+        std::uint64_t messages = 0;
+        std::uint64_t filled_ns = 0;
+        std::uint32_t address = 0;
+        bool used = false;
+    };
+    static constexpr std::size_t kBudgets = 64;
+
     static constexpr std::size_t kMaxEventsPerPoll = 256;
     static constexpr std::size_t kMaxRequestsPerPoll = 8;
 
@@ -142,12 +164,21 @@ private:
     std::size_t serve_requests() noexcept;
     void retransmit(Stream& stream, std::uint64_t first, std::uint32_t count,
                     const net::Endpoint& to) noexcept;
+    // How many of `wanted` messages may be resent to this address now.
+    // Takes them off both budgets.
+    [[nodiscard]] std::uint32_t allow(std::uint32_t address, std::uint32_t wanted) noexcept;
+    static void fill(Budget& budget, std::uint64_t now, std::uint32_t per_second) noexcept;
     void idle() const noexcept;
 
     std::array<Stream, core::kMaxShards> streams_{};
     std::size_t stream_count_ = 0;
     Packet packet_{};
     net::Socket requests_{};
+    std::array<Budget, kBudgets> budgets_{};
+    Budget budget_{};
+    std::uint32_t retransmit_per_address_ = 0;
+    std::uint32_t retransmit_per_second_ = 0;
+    std::uint64_t (*wall_)() noexcept = nullptr;
     std::uint64_t history_mask_ = 0;
     bool hold_until_durable_ = false;
     std::uint64_t heartbeat_ticks_ = 0;

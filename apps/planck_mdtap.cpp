@@ -41,8 +41,11 @@ constexpr char kUsage[] =
     "  --from-start               replay the stream from its first message.\n"
     "                             Needs --retransmit.\n"
     "  --count N                  exit after N messages            (run until Ctrl-C)\n"
-    "  --recovery ADDRESS:PORT    the venue's feed recovery service. With one of the\n"
-    "                             next two, ask it and exit, without listening:\n"
+    "  --recovery ADDRESS:PORT    the venue's feed recovery service. Listening, it\n"
+    "                             begins with a snapshot of the books, and a gap\n"
+    "                             too big to be resent is fetched from there and\n"
+    "                             never skipped. With one of the next two, ask it\n"
+    "                             and exit, without listening:\n"
     "  --snapshot                 print the stream's books as they stand\n"
     "  --replay-from N            print messages N onward, --count of them (1000)\n"
     "  --quiet                    print one summary line a second, not every message\n";
@@ -53,12 +56,47 @@ struct Tap {
     std::uint64_t trades = 0;
     std::uint64_t deletes = 0;
     std::uint64_t traded_qty = 0;
+    // Orders handed over as part of a snapshot. Not messages of the feed.
+    std::uint64_t resting = 0;
+    bool in_snapshot = false;
     bool quiet = false;
+
+    // True if the message was part of a snapshot, and dealt with.
+    bool snapshot_part(std::uint64_t sequence, const wire::Frame& frame) noexcept {
+        const auto u64 = [](std::uint64_t v) { return static_cast<unsigned long long>(v); };
+        wire::SnapshotBegin begin;
+        wire::MdAddOrder m;
+        if (ok(wire::decode(frame.bytes, begin))) {
+            in_snapshot = true;
+            std::printf("snapshot stream=%u last_sequence=%llu orders=%u\n", begin.stream_id,
+                        u64(begin.last_sequence), begin.orders);
+            return true;
+        }
+        if (frame.type == wire::MsgType::SnapshotEnd) {
+            in_snapshot = false;
+            std::printf("snapshot end: the feed follows from %llu\n", u64(sequence + 1));
+            return true;
+        }
+        if (!in_snapshot || !ok(wire::decode(frame.bytes, m))) {
+            return false;
+        }
+        ++resting;
+        if (!quiet) {
+            std::printf("resting symbol=%u %s qty=%u price=%d order_id=%llu time=%s\n",
+                        m.symbol_id,
+                        m.side == std::to_underlying(core::Side::Buy) ? "buy" : "sell", m.qty,
+                        m.price, u64(m.order_id), apps::format_time(m.timestamp).c_str());
+        }
+        return true;
+    }
 
     void operator()(std::uint64_t sequence, std::span<const std::byte> bytes) noexcept {
         const auto u64 = [](std::uint64_t v) { return static_cast<unsigned long long>(v); };
-        ++messages;
         const wire::Frame frame = wire::next_frame(bytes);
+        if (snapshot_part(sequence, frame)) {
+            return;
+        }
+        ++messages;
         switch (frame.type) {
             case wire::MsgType::MdAddOrder: {
                 wire::MdAddOrder m;
@@ -113,10 +151,12 @@ struct Tap {
 void print_summary(const Tap& tap, const feed::ReceiverStats& stats) noexcept {
     const auto u64 = [](std::uint64_t v) { return static_cast<unsigned long long>(v); };
     std::printf("summary messages=%llu adds=%llu trades=%llu deletes=%llu traded_qty=%llu "
-                "datagrams=%llu gaps=%llu requests=%llu lost=%llu\n",
+                "datagrams=%llu gaps=%llu requests=%llu lost=%llu stale_periods=%llu "
+                "snapshots=%llu replayed=%llu\n",
                 u64(tap.messages), u64(tap.adds), u64(tap.trades), u64(tap.deletes),
                 u64(tap.traded_qty), u64(stats.datagrams), u64(stats.gaps), u64(stats.requests),
-                u64(stats.lost));
+                u64(stats.lost), u64(stats.stale_periods), u64(stats.snapshots),
+                u64(stats.replayed));
 }
 
 // ---- asking the recovery service ----
@@ -327,6 +367,7 @@ int main(int argc, char** argv) {
     config.listen = listen;
     config.stream_id = stream;
     config.retransmit_server = retransmit;
+    config.recovery_server = recovery;
     config.from_start = from_start;
     // Static: the receive path keeps a datagram-sized buffer on the stack
     // already, and there is only ever one of these.
@@ -352,12 +393,23 @@ int main(int argc, char** argv) {
     std::uint64_t next_report = sys::monotonic_now().raw() + kNanosPerSecond;
     std::uint64_t reported = 0;
     std::uint64_t lost_reported = 0;
+    bool stale_reported = false;
 
     while (!stop.load(std::memory_order_relaxed) && (count == 0 || tap.messages < count)) {
         if (receiver.poll(tap) == 0) {
             // Nothing waiting. This is a viewer, not a trading system, so
             // it sleeps instead of spinning.
             static_cast<void>(::nanosleep(&nap, nullptr));
+        }
+        if (receiver.stale() != stale_reported && recovery.port != 0) {
+            stale_reported = receiver.stale();
+            if (stale_reported) {
+                std::printf("STALE: asking the recovery service. Nothing is shown until it "
+                            "has answered\n");
+            } else {
+                std::printf("WHOLE: in step with the stream from message %llu\n",
+                            static_cast<unsigned long long>(receiver.next_sequence()));
+            }
         }
         const std::uint64_t lost = receiver.stats().lost;
         if (lost != lost_reported) {

@@ -32,6 +32,9 @@ Status validate(const PublisherConfig& config) noexcept {
     if (config.heartbeat_interval.raw() == 0) {
         return Status::InvalidArgument;
     }
+    if (config.retransmit_per_address == 0 || config.retransmit_per_second == 0) {
+        return Status::InvalidArgument;
+    }
     if (!config.tee.empty() && config.tee.size() != config.shards.size()) {
         return Status::InvalidArgument;
     }
@@ -111,6 +114,11 @@ Status Publisher::init(const PublisherConfig& config) noexcept {
         (static_cast<sys::detail::U128>(config.heartbeat_interval.raw()) * clock_.ticks_per_second()) /
         1'000'000'000U);
     idle_ = config.idle;
+    retransmit_per_address_ = config.retransmit_per_address;
+    retransmit_per_second_ = config.retransmit_per_second;
+    wall_ = config.clock;
+    budget_.messages = config.retransmit_per_second;
+    budget_.filled_ns = (wall_ != nullptr) ? wall_() : sys::monotonic_now().raw();
     stream_count_ = count;
     return Status::Ok;
 }
@@ -273,8 +281,13 @@ void Publisher::retransmit(Stream& stream, std::uint64_t first, std::uint32_t co
         ++stats_.retransmit_refused;
         return;
     }
-    const std::uint64_t wanted = std::min<std::uint64_t>(count, kMaxRetransmitMessages);
-    const std::uint64_t last = std::min(first + wanted, end);
+    const auto held = static_cast<std::uint32_t>(
+        std::min<std::uint64_t>({count, kMaxRetransmitMessages, end - first}));
+    const std::uint32_t wanted = allow(to.address, held);
+    if (wanted < held) {
+        ++stats_.retransmit_limited;
+    }
+    const std::uint64_t last = first + wanted;
 
     for (std::uint64_t sequence = first; sequence < last; ++sequence) {
         const engine::MarketEvent& event = stream.history[sequence & history_mask_];
@@ -292,6 +305,47 @@ void Publisher::retransmit(Stream& stream, std::uint64_t first, std::uint32_t co
     if (packet_.count != 0) {
         flush(stream, &to);
     }
+}
+
+void Publisher::fill(Budget& budget, std::uint64_t now, std::uint32_t per_second) noexcept {
+    constexpr std::uint64_t kSecond = 1'000'000'000;
+    const std::uint64_t elapsed = std::min(now - budget.filled_ns, kSecond);
+    const std::uint64_t earned = (elapsed * per_second) / kSecond;
+    if (earned != 0) {
+        budget.messages = std::min<std::uint64_t>(budget.messages + earned, per_second);
+        budget.filled_ns = now;
+    }
+}
+
+std::uint32_t Publisher::allow(std::uint32_t address, std::uint32_t wanted) noexcept {
+    const std::uint64_t now = (wall_ != nullptr) ? wall_() : sys::monotonic_now().raw();
+    // This address's budget, or the one unused longest to give it. Someone
+    // who sends from many addresses gets a fresh one each time, which is
+    // why there is a budget for the port as a whole as well.
+    Budget* mine = nullptr;
+    Budget* oldest = &budgets_[0];
+    for (Budget& budget : budgets_) {
+        if (budget.used && budget.address == address) {
+            mine = &budget;
+            break;
+        }
+        if (!budget.used || (oldest->used && budget.filled_ns < oldest->filled_ns)) {
+            oldest = &budget;
+        }
+    }
+    if (mine == nullptr) {
+        mine = oldest;
+        *mine = Budget{
+            .messages = retransmit_per_address_, .filled_ns = now, .address = address, .used = true};
+    }
+    fill(*mine, now, retransmit_per_address_);
+    fill(budget_, now, retransmit_per_second_);
+
+    const auto allowed = static_cast<std::uint32_t>(
+        std::min<std::uint64_t>({wanted, mine->messages, budget_.messages}));
+    mine->messages -= allowed;
+    budget_.messages -= allowed;
+    return allowed;
 }
 
 void Publisher::idle() const noexcept {

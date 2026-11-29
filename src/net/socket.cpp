@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -234,6 +235,52 @@ Status tcp_connect(Endpoint remote, Socket& out) noexcept {
     }
     out = std::move(socket);
     return Status::Ok;
+}
+
+Status tcp_connect_start(Endpoint remote, Socket& out) noexcept {
+    Socket socket;
+    if (const Status status = open_socket(SOCK_STREAM, true, socket); !ok(status)) {
+        return status;
+    }
+    if (const Status status = set_option(socket.fd(), IPPROTO_TCP, TCP_NODELAY, 1); !ok(status)) {
+        return status;
+    }
+    const sockaddr_in address = to_sockaddr(remote);
+    int rc = -1;
+    for (int attempt = 0; attempt < kMaxInterruptRetries; ++attempt) {
+        rc = ::connect(socket.fd(), as_sockaddr(address), sizeof(address));
+        if (rc == 0 || errno != EINTR) {
+            break;
+        }
+    }
+    if (rc != 0 && errno != EINPROGRESS) {
+        return (errno == ECONNREFUSED) ? Status::Closed : sys::status_from_errno(errno);
+    }
+    out = std::move(socket);
+    return Status::Ok;
+}
+
+Status Socket::connect_status() const noexcept {
+    if (!valid()) {
+        return Status::InvalidArgument;
+    }
+    pollfd waiting{.fd = fd_, .events = POLLOUT, .revents = 0};
+    const int ready = ::poll(&waiting, 1, 0);
+    if (ready == 0 || (ready < 0 && errno == EINTR)) {
+        return Status::WouldBlock;
+    }
+    if (ready < 0) {
+        return sys::status_from_errno(errno);
+    }
+    int error = 0;
+    socklen_t size = sizeof(error);
+    if (::getsockopt(fd_, SOL_SOCKET, SO_ERROR, &error, &size) != 0) {
+        return sys::status_from_errno(errno);
+    }
+    if (error == 0) {
+        return Status::Ok;
+    }
+    return (error == ECONNREFUSED) ? Status::Closed : sys::status_from_errno(error);
 }
 
 Status udp_open_sender(Endpoint destination, Socket& out, std::uint8_t ttl, bool loopback) noexcept {

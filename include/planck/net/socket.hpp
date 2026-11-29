@@ -73,6 +73,11 @@ public:
     // rounds it and has its own floor and ceiling.
     [[nodiscard]] core::Status set_send_buffer(std::size_t bytes) noexcept;
 
+    // Of a socket from tcp_connect_start(): Ok once it is connected,
+    // WouldBlock while it is still trying, Closed if it was refused, and
+    // anything else if it failed some other way. Never blocks.
+    [[nodiscard]] core::Status connect_status() const noexcept;
+
 private:
     int fd_ = -1;
     bool stream_ = false;
@@ -91,6 +96,11 @@ private:
 // Connect to a server. Blocks until the connection is made or refused, then
 // returns a non-blocking socket with TCP_NODELAY. For clients and tools.
 [[nodiscard]] core::Status tcp_connect(Endpoint remote, Socket& out) noexcept;
+
+// Begin connecting and return at once, where tcp_connect() waits for as long
+// as the network takes to say no. Ok means under way: ask the socket's
+// connect_status() until it says something other than WouldBlock.
+[[nodiscard]] core::Status tcp_connect_start(Endpoint remote, Socket& out) noexcept;
 
 // ---- UDP ----
 

@@ -212,7 +212,7 @@ stats gateway sessions connections logins messages rejected busy reports
               recovered recoveries recovery_gaps duplicate_orders
               durable_waits
 stats feed    messages datagrams heartbeats send_failures retransmit_requests
-              retransmitted refused
+              retransmitted refused limited
 stats recovery open connections refused snapshots made replays replayed
               rejected protocol_errors timeouts overruns bytes messages
               streams_lost tee_dropped
@@ -243,6 +243,7 @@ What to watch:
 | `gateway protocol_errors` | Clients sent bytes that are not the protocol |
 | `feed send_failures` | The kernel refused datagrams. Subscribers will have gaps. |
 | `feed refused` | Retransmit requests for data older than the history. Those subscribers are lost (W-10). |
+| `feed limited` | Retransmit requests cut short or not answered because an address, or the port as a whole, had been resent all it may have that second (8,192 and 65,536 messages). An occasional one is a subscriber with a large gap, which will go to the recovery service. A steady climb is somebody leaning on the port. |
 | `recovery streams_lost` | The recovery service fell too far behind the publisher and has given up on a stream: every request for it is `NotReady` until the venue restarts (W-111). `tee_dropped` is how many messages it missed. The feed itself lost nothing. |
 | `recovery refused` | Connections closed on arrival: 64 were open, or 4 from that address. A few is a subscriber reconnecting hard. Many is somebody leaning on the port. |
 | `recovery rejected` | Requests answered with a reason and not with data. Mostly `Busy` and `TooOld`: subscribers asking too fast, or for more than the history holds. |
@@ -394,6 +395,13 @@ its history reaches, and needs `--retransmit`. `--count N` exits after N
 messages. `--quiet` prints one summary line a second in place of every
 message. It prints events and does not build books (W-62).
 
+Given `--recovery` as well, it behaves as a subscriber should. It prints
+`STALE:` and asks the recovery service for the books, prints them as
+`snapshot` and `resting` lines, and prints `WHOLE:` with the sequence
+number it is in step from. After that it prints the feed. A gap too big
+for `--retransmit`, or with no `--retransmit` at all, sends it back to
+`STALE:` and the service, and never to `LOST`.
+
 The second form asks the venue's recovery service and exits, without
 listening to the feed. `--snapshot` prints every resting order of the
 stream, oldest first, and the sequence number to apply the feed from.
@@ -433,5 +441,5 @@ See [benchmarks.md](benchmarks.md).
 
 Before putting this in front of anyone, read the Gateway, Feed, Journal and
 Programs sections of [weaknesses.md](weaknesses.md). In short: a login
-token sent in the clear, report recovery that does not reach back past a restart, a feed client that does not yet use snapshots, an unprotected retransmit port, asynchronous
+token sent in the clear, report recovery that does not reach back past a restart, a retransmit port that is rationed and still answers unproven addresses, asynchronous
 durability, no clean shutdown for clients, and no monitoring beyond stdout.

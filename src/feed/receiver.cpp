@@ -27,10 +27,15 @@ Status Receiver::init(const ReceiverConfig& config) noexcept {
         }
     }
     server_ = config.retransmit_server;
+    recovery_server_ = config.recovery_server;
     stream_id_ = config.stream_id;
     expected_ = config.from_start ? 1 : 0;
     gap_end_ = 0;
     live_ = std::move(live);
+    if (recovery_server_.port != 0 && !config.from_start) {
+        // Books first. The live stream is only watched until they are in.
+        become_stale();
+    }
     return Status::Ok;
 }
 
@@ -46,6 +51,12 @@ bool Receiver::accept(std::span<const std::byte> datagram, wire::PacketHeader& h
     }
     ++stats_.datagrams;
 
+    if (stale_) {
+        // Not delivered: the recovery service will supply it in its turn.
+        // Only note how far the stream has got.
+        gap_end_ = std::max(gap_end_, header.sequence + header.count);
+        return false;
+    }
     if (expected_ == 0) {
         // First contact. Start wherever the stream is now.
         expected_ = header.sequence;
@@ -85,15 +96,22 @@ void Receiver::made_progress() noexcept {
 }
 
 void Receiver::chase_gap() noexcept {
-    if (gap_end_ == 0) {
+    if (gap_end_ == 0 || stale_) {
         return;
     }
     PLANCK_ASSERT(expected_ != 0 && expected_ < gap_end_);
 
-    const bool can_ask = replies_.valid() && (requests_unanswered_ < kMaxRequests);
+    const bool have_service = recovery_server_.port != 0;
+    const bool too_big = have_service && (gap_end_ - expected_) > kMaxRetransmitGap;
+    const bool can_ask = replies_.valid() && (requests_unanswered_ < kMaxRequests) && !too_big;
+    if (!can_ask && have_service) {
+        become_stale();
+        return;
+    }
     if (!can_ask) {
         // No publisher to ask, or it has stopped answering. Skip the hole and
         // carry on from the live stream. The caller's books are now wrong.
+        broken_ = true;
         stats_.lost += gap_end_ - expected_;
         expected_ = gap_end_;
         gap_end_ = 0;
@@ -121,6 +139,219 @@ void Receiver::send_request() noexcept {
     // If this is lost too, the retry timer sends another.
     static_cast<void>(replies_.send_to(bytes, server_));
     ++stats_.requests;
+}
+
+// ---- the recovery service ----
+
+void Receiver::become_stale() noexcept {
+    PLANCK_EXPECT(!stale_ && link_ == Link::Down);
+    stale_ = true;
+    retry_at_ns_ = 0;
+    ++stats_.stale_periods;
+}
+
+void Receiver::recovery_failed(core::Nanos retry_in) noexcept {
+    tcp_.close();
+    link_ = Link::Down;
+    retry_at_ns_ = sys::monotonic_now().raw() + retry_in.raw();
+    ++stats_.recovery_failures;
+}
+
+void Receiver::heard_from_service() noexcept {
+    deadline_ns_ = sys::monotonic_now().raw() + kRecoveryTimeout.raw();
+}
+
+void Receiver::drive_recovery() noexcept {
+    if (!stale_) {
+        return;
+    }
+    const std::uint64_t now = sys::monotonic_now().raw();
+    switch (link_) {
+        case Link::Down:
+            if (now < retry_at_ns_) {
+                return;
+            }
+            if (!ok(net::tcp_connect_start(recovery_server_, tcp_))) {
+                recovery_failed(kRecoveryRetry);
+                return;
+            }
+            link_ = Link::Connecting;
+            rx_length_ = 0;
+            deadline_ns_ = now + kRecoveryTimeout.raw();
+            return;
+        case Link::Connecting: {
+            const Status status = tcp_.connect_status();
+            if (ok(status)) {
+                // With no place in the stream there is nothing to replay from.
+                ask((expected_ == 0) ? Ask::Snapshot : Ask::Replay);
+            } else if (status != Status::WouldBlock || now > deadline_ns_) {
+                recovery_failed(kRecoveryRetry);
+            }
+            return;
+        }
+        case Link::Waiting:
+            if (now >= retry_at_ns_) {
+                ask(asked_);
+            }
+            return;
+        case Link::Asked:
+            if (now > deadline_ns_) {
+                recovery_failed(kRecoveryRetry);
+            }
+            return;
+    }
+}
+
+void Receiver::ask(Ask what) noexcept {
+    std::array<std::byte, sizeof(wire::ReplayRequest)> bytes{};
+    std::size_t length = 0;
+    if (what == Ask::Snapshot) {
+        wire::SnapshotRequest request;
+        request.stream_id = stream_id_;
+        std::memcpy(bytes.data(), &request, sizeof(request));
+        length = sizeof(request);
+    } else {
+        PLANCK_ASSERT(expected_ != 0);
+        wire::ReplayRequest request;
+        request.stream_id = stream_id_;
+        request.first_sequence = expected_;
+        request.count = replay_messages_;
+        std::memcpy(bytes.data(), &request, sizeof(request));
+        length = sizeof(request);
+        ++stats_.replays;
+    }
+    const net::IoResult result = tcp_.send({bytes.data(), length});
+    if (!ok(result.status) || result.bytes != length) {
+        recovery_failed(kRecoveryRetry);
+        return;
+    }
+    asked_ = what;
+    part_ = Part::Begin;
+    link_ = Link::Asked;
+    heard_from_service();
+}
+
+Receiver::Take Receiver::take(const wire::Frame& frame, std::uint64_t& sequence) noexcept {
+    if (part_ == Part::Begin) {
+        return take_begin(frame, sequence);
+    }
+    if (asked_ == Ask::Snapshot && part_ == Part::Body) {
+        if (frame.type != wire::MsgType::MdAddOrder) {
+            recovery_failed(kRecoveryRetry);
+            return Take::Stop;
+        }
+        sequence = answer_sequence_;
+        if (--answer_left_ == 0) {
+            part_ = Part::End;
+        }
+        return Take::Deliver;
+    }
+    if (asked_ == Ask::Snapshot) {
+        wire::SnapshotEnd end;
+        if (!ok(wire::decode(frame.bytes, end)) || end.stream_id != stream_id_ ||
+            end.last_sequence != answer_sequence_) {
+            recovery_failed(kRecoveryRetry);
+            return Take::Stop;
+        }
+        // The handler's books are now those of the stream after this
+        // message, wherever the receiver was before.
+        sequence = answer_sequence_;
+        expected_ = answer_sequence_ + 1;
+        ++stats_.snapshots;
+        answer_complete();
+        return Take::Deliver;
+    }
+
+    // A replayed message. They come in order from the one asked for.
+    if (wire::is_recovery(frame.type) || answer_sequence_ != expected_) {
+        recovery_failed(kRecoveryRetry);
+        return Take::Stop;
+    }
+    sequence = expected_;
+    ++expected_;
+    ++answer_sequence_;
+    ++stats_.messages;
+    ++stats_.replayed;
+    if (--answer_left_ == 0) {
+        answer_complete();
+    }
+    return Take::Deliver;
+}
+
+Receiver::Take Receiver::take_begin(const wire::Frame& frame, std::uint64_t& sequence) noexcept {
+    wire::RecoveryRejected rejected;
+    if (ok(wire::decode(frame.bytes, rejected))) {
+        refused(rejected.reason);
+        return Take::Stop;
+    }
+    if (asked_ == Ask::Snapshot) {
+        wire::SnapshotBegin begin;
+        if (!ok(wire::decode(frame.bytes, begin)) || begin.stream_id != stream_id_) {
+            recovery_failed(kRecoveryRetry);
+            return Take::Stop;
+        }
+        answer_sequence_ = begin.last_sequence;
+        answer_left_ = begin.orders;
+        part_ = (begin.orders == 0) ? Part::End : Part::Body;
+        sequence = begin.last_sequence;
+        return Take::Deliver;
+    }
+    wire::ReplayBegin begin;
+    if (!ok(wire::decode(frame.bytes, begin)) || begin.stream_id != stream_id_ ||
+        begin.first_sequence != expected_ || begin.count == 0) {
+        recovery_failed(kRecoveryRetry);
+        return Take::Stop;
+    }
+    answer_sequence_ = begin.first_sequence;
+    answer_left_ = begin.count;
+    part_ = Part::Body;
+    return Take::Skip;
+}
+
+void Receiver::refused(wire::RecoveryRejectReason reason) noexcept {
+    using wire::RecoveryRejectReason;
+    switch (reason) {
+        case RecoveryRejectReason::TooOld:
+            // What was missed is gone. The books as they stand are not.
+            ask(Ask::Snapshot);
+            return;
+        case RecoveryRejectReason::TooMany:
+            replay_messages_ = std::max<std::uint32_t>(replay_messages_ / 2, 1);
+            ask(asked_);
+            return;
+        case RecoveryRejectReason::Busy:
+        case RecoveryRejectReason::NotYet:
+            // Both pass. Keep the connection and ask again shortly.
+            link_ = Link::Waiting;
+            retry_at_ns_ = sys::monotonic_now().raw() + kRecoveryAskAgain.raw();
+            return;
+        case RecoveryRejectReason::UnsupportedVersion:
+        case RecoveryRejectReason::UnknownStream:
+        case RecoveryRejectReason::NotReady:
+            break;
+    }
+    // Asking again at once will not help. Stay stale and try now and then:
+    // only a venue that restarts or is put right changes the answer.
+    recovery_failed(core::Nanos{4 * kRecoveryRetry.raw()});
+}
+
+void Receiver::answer_complete() noexcept {
+    part_ = Part::Begin;
+    const std::uint64_t behind = (gap_end_ > expected_) ? (gap_end_ - expected_) : 0;
+    if (behind > kMaxRetransmitGap || (behind != 0 && !replies_.valid())) {
+        // The stream moved on while the answer came. Ask for that too.
+        ask(Ask::Replay);
+        return;
+    }
+    // Whole, or near enough for the retransmit port to finish.
+    tcp_.close();
+    link_ = Link::Down;
+    stale_ = false;
+    requests_unanswered_ = 0;
+    last_request_ns_ = 0;
+    if (behind == 0) {
+        gap_end_ = 0;
+    }
 }
 
 }  // namespace planck::feed
