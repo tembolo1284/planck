@@ -9,6 +9,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <csignal>
 #include <cstdio>
 #include <memory>
 #include <string_view>
@@ -16,6 +17,7 @@
 
 #include <sched.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #include <time.h>
 
 #include "planck/core/bits.hpp"
@@ -52,6 +54,9 @@ constexpr char kUsage[] =
     "  --feed ADDRESS:PORT        market data, UDP. Shard N   (239.255.42.1:30001)\n"
     "                             sends to PORT + N. A multicast group or a plain address.\n"
     "  --retransmit ADDRESS:PORT  feed retransmit requests    (0.0.0.0:30000)\n"
+    "  --stall-limit MS           stop the venue if a shard cannot hand over its\n"
+    "                             output, or the journal's disk does not answer,\n"
+    "                             for this long. 0: wait for ever       (10000)\n"
     "  --recovery ADDRESS:PORT    feed recovery, TCP: the books as a snapshot, and\n"
     "                             messages missed, for a subscriber that has lost\n"
     "                             its place. Without this there is none.\n"
@@ -124,6 +129,7 @@ struct Options {
     bool stop_on_journal_failure = true;
     std::uint32_t heartbeat_ms = 1000;
     std::uint32_t idle_timeout_ms = 5000;
+    std::uint32_t stall_limit_ms = 10'000;
     std::uint32_t retain_reports = 1024;
     std::uint32_t retain_sessions = 256;
     // Empty means anyone may log in.
@@ -758,6 +764,7 @@ void print_stats(const Venue& venue, std::uint32_t shards) noexcept {
         !args.number<std::uint32_t>("--journal-sync", options.journal_sync_ms, 0, 60'000) ||
         !args.number<std::uint32_t>("--heartbeat", options.heartbeat_ms, 0, 60'000) ||
         !args.number<std::uint32_t>("--idle-timeout", options.idle_timeout_ms, 0, 60'000) ||
+        !args.number<std::uint32_t>("--stall-limit", options.stall_limit_ms, 0, 3'600'000) ||
         !args.number<std::uint32_t>("--retain-reports", options.retain_reports, 0, 1U << 20) ||
         !args.number<std::uint32_t>("--retain-sessions", options.retain_sessions, 1, 0xFFFF)) {
         return false;
@@ -1018,6 +1025,11 @@ void print_banner(const Venue& venue, const Options& options) noexcept {
                     apps::format_endpoint(venue.destinations[i]).c_str());
     }
     std::printf("order entry on %s\n", apps::format_endpoint(venue.gateway.endpoint).c_str());
+    if (options.stall_limit_ms != 0) {
+        std::printf("a shard or a disk stuck for %u ms stops the venue\n", options.stall_limit_ms);
+    } else {
+        std::printf("a shard or a disk that is stuck is waited for, for ever (--stall-limit 0)\n");
+    }
     if (options.restricted()) {
         std::printf("clients: %zu listed in %.*s\n", venue.credentials.size(),
                     static_cast<int>(options.clients.size()), options.clients.data());
@@ -1143,6 +1155,87 @@ void print_banner(const Venue& venue, const Options& options) noexcept {
     return true;
 }
 
+// What a shard hands over, and who is supposed to take it.
+struct Handover {
+    const char* what;
+    const char* taker;
+};
+[[nodiscard]] Handover handover(engine::Shard::Output output) noexcept {
+    switch (output) {
+        case engine::Shard::Output::Reports:
+            return {"its reports", "the order entry gateway"};
+        case engine::Shard::Output::Market:
+            return {"its market data", "the market data publisher"};
+        case engine::Shard::Output::Journal:
+            return {"its journal records", "the journal recorder"};
+        case engine::Shard::Output::None:
+            break;
+    }
+    return {"its output", "whoever takes it"};
+}
+
+// What the main thread remembers between looks.
+struct StallWatch {
+    std::array<bool, core::kMaxShards> shard_warned{};
+    bool disk_warned = false;
+};
+
+// Look for a shard that cannot hand over its output, and for a sync the
+// disk has not answered. Warns at half the limit. True at the limit: the
+// venue must stop (S-42).
+[[nodiscard]] bool stuck_too_long(const Venue& venue, const Options& options,
+                                  StallWatch& watch) noexcept {
+    const std::uint64_t limit = std::uint64_t{options.stall_limit_ms} * 1'000'000;
+    const std::uint64_t now = sys::monotonic_now().raw();
+    const auto ms = [now](std::uint64_t since) {
+        return static_cast<unsigned long long>((now - since) / 1'000'000);
+    };
+    bool stop = false;
+    for (std::uint32_t i = 0; i < options.shards; ++i) {
+        const engine::Shard& shard = venue.shards[i].shard;
+        const std::uint64_t since = shard.stalled_since();
+        const apps::Stuck verdict = apps::stuck(since, now, limit, watch.shard_warned[i]);
+        if (verdict == apps::Stuck::No) {
+            continue;
+        }
+        const Handover stuck = handover(shard.stalled_on());
+        if (verdict == apps::Stuck::Warn) {
+            std::fprintf(stderr, "planckd: WARNING: shard %u has waited %llu ms to hand over %s. "
+                                 "%s is not taking it. At %u ms the venue stops.\n",
+                         i, ms(since), stuck.what, stuck.taker, options.stall_limit_ms);
+        } else {
+            std::fprintf(stderr, "planckd: SHARD %u IS STUCK. For %llu ms it has not been able to "
+                                 "hand over %s, because %s is not taking it. The venue is "
+                                 "stopping.\n",
+                         i, ms(since), stuck.what, stuck.taker);
+            stop = true;
+        }
+    }
+    if (options.journaling()) {
+        const std::uint64_t since = venue.journal.recorder.syncing_since();
+        const apps::Stuck verdict = apps::stuck(since, now, limit, watch.disk_warned);
+        if (verdict == apps::Stuck::Warn) {
+            std::fprintf(stderr, "planckd: WARNING: the journal's disk has not answered a sync "
+                                 "for %llu ms. At %u ms the venue stops.\n",
+                         ms(since), options.stall_limit_ms);
+        } else if (verdict == apps::Stuck::Stop) {
+            std::fprintf(stderr, "planckd: THE JOURNAL'S DISK IS STUCK. A sync has not been "
+                                 "answered for %llu ms. The venue is stopping.\n",
+                         ms(since));
+            stop = true;
+        }
+    }
+    return stop;
+}
+
+// A venue that stops because something is stuck may not be able to stop
+// its threads: one of them may be the thing that is stuck. Give it this
+// long and then leave regardless.
+constexpr unsigned kStuckExitSeconds = 5;
+void leave_regardless(int) noexcept {
+    ::_exit(1);
+}
+
 int run(const Options& options) noexcept {
     const std::atomic<bool>& stop = apps::stop_on_signal();
     if (options.lock_memory) {
@@ -1182,8 +1275,23 @@ int run(const Options& options) noexcept {
     std::uint32_t ticks = 0;
     bool journal_failure_reported = false;
     bool stopped_by_failure = false;
+    StallWatch watch;
     while (!stop.load(std::memory_order_relaxed)) {
         static_cast<void>(::nanosleep(&tick, nullptr));
+        if (stuck_too_long(*venue, options, watch)) {
+            // A shard waiting inside a command for room that will not come
+            // has to be told, or it never looks at the stop flag.
+            for (std::uint32_t i = 0; i < options.shards; ++i) {
+                venue->shards[i].shard.abandon();
+            }
+            std::fprintf(stderr, "planckd: if the venue has not stopped in %u seconds it exits "
+                                 "as it stands\n",
+                         kStuckExitSeconds);
+            static_cast<void>(std::signal(SIGALRM, leave_regardless));
+            static_cast<void>(::alarm(kStuckExitSeconds));
+            stopped_by_failure = true;
+            break;
+        }
         if (!journal_failure_reported && venue->journal.failed.get() != 0) {
             if (options.stop_on_journal_failure) {
                 // A venue that cannot record what it does should not be
@@ -1233,3 +1341,4 @@ int main(int argc, char** argv) {
     }
     return run(options);
 }
+

@@ -77,3 +77,7 @@ __pycache__/
 # there is no lock file worth keeping.
 /rust/*/target/
 /rust/*/Cargo.lock
+# The scripts that carry a step's edits into the tree. Run them from where
+# they were downloaded: they are not part of the project.
+/step*.py
+/fix_*.py

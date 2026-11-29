@@ -60,6 +60,9 @@ protected:
         second.cancel_on_disconnect = cancel_on_disconnect_;
         first.journal_ring_capacity = journal_ring_;
         second.journal_ring_capacity = journal_ring_;
+        if (first_market_ring_ != 0) {
+            first.market_ring_capacity = first_market_ring_;
+        }
         ASSERT_EQ(shards_[0]->init(first), Status::Ok);
         ASSERT_EQ(shards_[1]->init(second), Status::Ok);
         pointers_ = {shards_[0].get(), shards_[1].get()};
@@ -118,6 +121,10 @@ protected:
     // Not zero: the shards journal. Nothing in these tests records the
     // journal, so a test that wants a command to be durable says so itself.
     std::uint32_t journal_ring_ = 0;
+    // Not zero: the first shard's market ring holds only this much. Nothing
+    // in these tests takes market data, so that shard soon cannot hand any
+    // more over.
+    std::uint32_t first_market_ring_ = 0;
 };
 
 TEST(GatewayConfigTest, RejectsBadConfigurations) {
@@ -689,6 +696,59 @@ TEST_F(GatewayTest, FullCommandRingIsReportedAsBusy) {
     for (std::uint64_t i = 1; i <= 4; ++i) {
         EXPECT_EQ(alice->expect<wire::OrderAccepted>().client_order_id, i);
     }
+}
+
+// One shard's market data has nobody to take it. That shard stops, says
+// so, and its clients are told Busy. The other shard never notices.
+TEST_F(GatewayTest, AShardThatIsStuckDoesNotStopTheOthers) {
+    first_market_ring_ = static_cast<std::uint32_t>(engine::Shard::kStageCapacity);
+    start({}, 16);
+    const auto alice = client();
+    alice->login(1);
+    // One at a time, each answered, until the shard has nowhere to put the
+    // market data of the last one.
+    std::uint64_t id = 1;
+    for (; id <= 1000 && shards_[0]->stalled_since() == 0; ++id) {
+        alice->send(limit(3, core::Side::Buy, 950, 1, id));
+        static_cast<void>(alice->expect<wire::OrderAccepted>());
+    }
+    EXPECT_GT(id, engine::Shard::kStageCapacity);
+    // Sixteen more queue up behind it. After that the gateway has nowhere
+    // to put an order for this shard, and says so.
+    for (std::uint64_t i = 0; i < 20; ++i, ++id) {
+        alice->send(limit(3, core::Side::Buy, 950, 1, id));
+    }
+    for (int i = 0; i < 4; ++i) {
+        EXPECT_EQ(alice->expect<wire::OrderRejected>().reason, wire::RejectCode::Busy);
+    }
+    EXPECT_TRUE(alice->quiet()) << "an order was answered by a shard that is stuck";
+    ASSERT_NE(shards_[0]->stalled_since(), 0U) << "the shard is stuck and does not say so";
+    EXPECT_EQ(shards_[0]->stalled_on(), engine::Shard::Output::Market);
+
+    // The other shard trades as if nothing had happened.
+    EXPECT_EQ(shards_[1]->stalled_since(), 0U);
+    const auto bob = client();
+    bob->login(2);
+    const auto carol = client();
+    carol->login(3);
+    bob->send(limit(700, core::Side::Sell, 10, 5, 1));
+    static_cast<void>(bob->expect<wire::OrderAccepted>());
+    carol->send(limit(700, core::Side::Buy, 10, 5, 1));
+    static_cast<void>(carol->expect<wire::OrderAccepted>());
+    EXPECT_EQ(carol->expect<wire::Executed>().qty, 5U);
+    EXPECT_EQ(bob->expect<wire::Executed>().qty, 5U);
+    EXPECT_EQ(shards_[1]->stalled_since(), 0U);
+
+    // Somebody takes the market data at last. The queued orders go through
+    // and the shard is no longer waiting.
+    for (int i = 0; i < 8; ++i) {
+        shards_[0]->market().drain(1U << 20, [](const engine::MarketEvent&) noexcept {});
+        pump();
+    }
+    for (std::uint64_t i = 0; i < 16; ++i) {
+        static_cast<void>(alice->expect<wire::OrderAccepted>());
+    }
+    EXPECT_EQ(shards_[0]->stalled_since(), 0U);
 }
 
 TEST_F(GatewayTest, SessionLimitIsEnforced) {

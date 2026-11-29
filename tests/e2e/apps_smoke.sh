@@ -85,6 +85,8 @@ start_venue venue.log
 expect venue.log '^journal in .*, synced within 10 ms$' "the journal's default sync interval changed"
 expect venue.log '^durable: no\. ' "a venue not asked to be durable says that it is"
 expect venue.log '^if the journal fails the venue stops$' "the venue does not say what a failed journal does"
+expect venue.log '^a shard or a disk stuck for 10000 ms stops the venue$' \
+    "the venue does not say how long it waits for something that is stuck"
 expect venue.log '^shard 1 replayed 0 commands$' "a first start found something to replay"
 expect venue.log "^feed recovery on 127.0.0.1:$recovery_port\$" "the venue has no recovery service"
 expect venue.log '^clients: 3 listed in ' "the venue did not read its clients file"
@@ -406,6 +408,8 @@ expect bad1.log 'needs --journal' "the refusal must say what is missing"
 [ $? -eq 2 ] || fail "a durable venue that carries on without its journal must be refused"
 "$bin/planckd" --on-journal-failure sometimes > "$work/bad3.log" 2>&1
 [ $? -eq 2 ] || fail "--on-journal-failure takes stop or continue and nothing else"
+"$bin/planckd" --stall-limit 3600001 > "$work/forever.log" 2>&1
+[ $? -eq 2 ] || fail "a stall limit of more than an hour must be refused"
 [ ! -e "$work/none" ] || fail "a venue that refused its options made a journal directory"
 
 # ---- a journal that can no longer be written ----
@@ -449,7 +453,9 @@ told="$(grep -c '^accepted \|^rejected ' "$work/flood.log")"
 
 # What the journal holds is what the venue did, and every answer the client
 # was given is among it.
-start_venue venue4.log
+start_venue venue4.log --stall-limit 0
+expect venue4.log '^a shard or a disk that is stuck is waited for, for ever ' \
+    "a venue told to wait for ever does not say so"
 after="$(sed -n 's/^shard 1 replayed \([0-9]*\) commands.*/\1/p' "$work/venue4.log")"
 [ $((after - before)) -ge "$told" ] ||
     fail "the client was told of $told orders and the journal holds $((after - before)) new commands"
@@ -457,5 +463,77 @@ echo "journal failure: the client was told of $told orders, the journal holds $(
 kill "$venue_pid"
 wait "$venue_pid" 2>/dev/null
 venue_pid=""
+
+# ---- A disk that stops answering ----
+
+# Not a failed write, which the recorder can report, but a sync that never
+# comes back: the recorder is inside the call and can say nothing. The
+# venue has to notice from outside, say what is wrong, and stop. A small
+# library loaded in front of the C library makes every sync hang once a
+# certain file exists. It cannot be loaded in front of a sanitizer's own,
+# so those builds skip this.
+compiler="${CC:-cc}"
+if ! command -v "$compiler" > /dev/null 2>&1; then
+    echo "disk stall: skipped, no C compiler"
+elif ldd "$bin/planckd" | grep -q -e 'libasan' -e 'libtsan' -e 'libubsan'; then
+    echo "disk stall: skipped under a sanitizer"
+else
+    cat > "$work/hang.c" <<'HANG'
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdlib.h>
+#include <unistd.h>
+int fdatasync(int fd) {
+    static int (*real)(int);
+    const char* hang = getenv("PLANCK_TEST_HANG");
+    if (real == 0) {
+        real = (int (*)(int))dlsym(RTLD_NEXT, "fdatasync");
+    }
+    if (hang != 0 && access(hang, F_OK) == 0) {
+        sleep(120);
+    }
+    return real(fd);
+}
+HANG
+    "$compiler" -shared -fPIC -o "$work/hang.so" "$work/hang.c" -ldl ||
+        fail "could not build the library that makes a sync hang"
+    PLANCK_TEST_HANG="$work/hang-now" LD_PRELOAD="$work/hang.so" "$bin/planckd" --listen "127.0.0.1:$order_port" \
+        --feed "127.0.0.1:$quiet_feed_port" --retransmit "127.0.0.1:$retransmit_port" \
+        --symbols 2 --orders 4096 --huge off --journal "$work/stuck-journal" --durable \
+        --stall-limit 1000 > "$work/venue5.log" 2>&1 &
+    venue_pid=$!
+    wait_for venue5.log '^ready$'
+    expect venue5.log '^a shard or a disk stuck for 1000 ms stops the venue$' \
+        "the venue did not take its stall limit"
+    : > "$work/hang-now"
+    # The venue promised to answer only what is on disk, so this order gets
+    # no answer, and the venue is gone before the client gives up.
+    printf 'buy 1 1 1000\nwait 20000\n' |
+        "$bin/planck-client" --connect "127.0.0.1:$order_port" --client-id 1 \
+        > "$work/unanswered.log" 2>&1 &
+    waiter_pid=$!
+    # One second to notice, five more if it cannot stop its threads.
+    for _ in $(seq 1 150); do
+        kill -0 "$venue_pid" 2>/dev/null || break
+        sleep 0.1
+    done
+    if kill -0 "$venue_pid" 2>/dev/null; then
+        fail "a venue whose disk hung was still running fifteen seconds later"
+    fi
+    wait "$venue_pid"
+    venue_status=$?
+    venue_pid=""
+    kill "$waiter_pid" 2>/dev/null
+    wait "$waiter_pid" 2>/dev/null
+    [ "$venue_status" -eq 1 ] || fail "a venue whose disk hung exited with $venue_status, not 1"
+    expect venue5.log "^planckd: WARNING: the journal's disk has not answered a sync for " \
+        "the venue gave no warning that its disk had gone quiet"
+    expect venue5.log "^planckd: THE JOURNAL'S DISK IS STUCK\. .* The venue is stopping\.\$" \
+        "the venue did not say why it stopped"
+    if grep -q '^accepted ' "$work/unanswered.log"; then
+        fail "an order was answered that never reached the disk"
+    fi
+    echo "disk stall: the venue said so and stopped"
+fi
 
 echo "PASS"

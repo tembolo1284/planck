@@ -197,6 +197,35 @@ public:
         return journal_failed_.load(std::memory_order_acquire);
     }
     void note_journal_failed() noexcept { journal_failed_.store(true, std::memory_order_release); }
+
+    // ---- a shard that cannot hand over its output (S-42) ----
+
+    // A shard never drops a report, a market event or a journal entry. If
+    // the ring one of them goes on stays full, the shard takes no more
+    // commands until it has room, and says so here. Readable from any
+    // thread: this is how a venue notices that a consumer has died.
+    enum class Output : std::uint8_t { None, Reports, Market, Journal };
+    // Since when the shard has been waiting with nothing going out at
+    // all, by the system's monotonic clock in nanoseconds, or zero if it
+    // is not waiting. A consumer that is only slow keeps setting this
+    // back: every message it takes is progress.
+    [[nodiscard]] std::uint64_t stalled_since() const noexcept {
+        return stalled_since_.load(std::memory_order_acquire);
+    }
+    // What it is waiting to hand over. Meaningful while stalled_since()
+    // is not zero.
+    [[nodiscard]] Output stalled_on() const noexcept {
+        return stalled_on_.load(std::memory_order_acquire);
+    }
+    // Any thread. Tells a shard that is waiting inside one command for
+    // room that none is coming: it drops what that command had left to
+    // say, journals nothing more and handles nothing more. For a venue
+    // that is stopping because the shard is stuck. There is no way back.
+    void abandon() noexcept { abandon_.store(true, std::memory_order_release); }
+    // True once the shard has acted on abandon().
+    [[nodiscard]] bool gave_up() const noexcept {
+        return gave_up_seen_.load(std::memory_order_acquire);
+    }
     [[nodiscard]] bool cancels_on_disconnect() const noexcept { return owner_links_ != nullptr; }
     // How many commands this shard has handled, replayed ones included. The
     // next JournalEntry will carry this plus one.
@@ -315,6 +344,24 @@ private:
     void flush_reports_blocking() noexcept;
     void flush_market_blocking() noexcept;
     void idle() const noexcept;
+    // Say that the shard is waiting for room, or that it no longer is.
+    void note_stall(Output output) noexcept;
+    void clear_stall() noexcept {
+        if (stalled_) [[unlikely]] {
+            stalled_ = false;
+            stalled_since_.store(0, std::memory_order_release);
+        }
+    }
+    // What is staged and has not gone: the first of them in the order the
+    // shard tries them.
+    [[nodiscard]] Output waiting_on() const noexcept {
+        return (report_count_ != 0)   ? Output::Reports
+               : (market_count_ != 0) ? Output::Market
+               : journal_pending_     ? Output::Journal
+                                      : Output::None;
+    }
+    // True if another thread has said to stop waiting. Sets gave_up_.
+    [[nodiscard]] bool told_to_give_up() noexcept;
 
     // Hot state first.
     book::OrderBook* books_ = nullptr;
@@ -332,6 +379,15 @@ private:
     // publisher's: a line of their own, away from what the shard writes.
     alignas(core::kCacheLine) std::atomic<std::uint64_t> durable_{0};
     std::atomic<bool> journal_failed_{false};
+    // Written by the shard, or to it, only when it is stuck. Read by
+    // whoever watches it.
+    std::atomic<std::uint64_t> stalled_since_{0};
+    std::atomic<Output> stalled_on_{Output::None};
+    std::atomic<bool> abandon_{false};
+    std::atomic<bool> gave_up_seen_{false};
+    // The shard's own copies, so that the usual path reads no atomic.
+    bool stalled_ = false;
+    bool gave_up_ = false;
     // True while try_replay() is handling a command.
     bool replaying_ = false;
     // A close in progress: the next order to cancel, the session whose list

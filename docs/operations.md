@@ -31,6 +31,7 @@ planckd [options]
 | `--journal-sync MS` | 10, or 0 with `--durable` | Longest a command may wait to reach the disk. 0 syncs after every write. |
 | `--durable` | off | Tell nobody what a command did until it is on disk: no report to a client, nothing on the feed. Needs `--journal`, and makes `--journal-sync` default to 0. Every answer then waits for one sync. |
 | `--on-journal-failure stop\|continue` | stop | What a venue does when it can no longer write its journal. `stop` shuts it down. `continue` carries on unrecorded. Not allowed with `--durable`. |
+| `--stall-limit MS` | 10000 | Stop the venue if a shard has handed nothing over, or the journal's disk has not answered a sync, for this long. It warns at half of it. 0 waits for ever. See "When something is stuck". |
 | `--cpus LIST` | none | Pin threads, for example `2-5` or `2,4,6,8` |
 | `--idle spin\|yield\|sleep` | spin with `--cpus`, else sleep | What an idle thread does |
 | `--huge off\|try\|require` | try | 2 MiB pages |
@@ -56,6 +57,7 @@ feed recovery on 0.0.0.0:30100
 journal in /var/planck, synced within 10 ms
 durable: no. A command is answered before it is on disk (--durable)
 if the journal fails the venue stops
+a shard or a disk stuck for 10000 ms stops the venue
 shard 0 replayed 18234 commands
 shard 1 replayed 17790 commands
 ready
@@ -230,7 +232,7 @@ What to watch:
 
 | Counter | If it is not zero, or is climbing |
 |---------|-----------------------------------|
-| `engine stalls` | A consumer of the shard's output is too slow. The shard waited. |
+| `engine stalls` | A consumer of the shard's output is too slow. The shard waited. A wait that does not end is another matter: see "When something is stuck". |
 | `gateway busy` | Orders were rejected because a command ring was full. The shard is the bottleneck. |
 | `engine disconnect_cancels` | Orders cancelled because their client's connection ended, or the venue started. Not included in `cancels`. |
 | `engine commands` | Counts sessions closing as well as orders and cancels. One per shard for each client that leaves, and one per shard at each start. |
@@ -266,6 +268,48 @@ the process. It leaves out the kernel on both sides (W-66). Use
 
 Counters reach the printout up to 1024 loop passes late, so the last digits
 of two lines printed together may not agree.
+
+## When something is stuck
+
+A shard hands its reports to the gateway, its market data to the
+publisher and its journal records to the recorder, and never drops any of
+them. If one of those three stops taking, the shard waits. The recorder in
+turn waits on the disk. `planckd` watches both waits (S-42).
+
+At half of `--stall-limit` it warns, on stderr:
+
+```
+planckd: WARNING: shard 1 has waited 5012 ms to hand over its market data. the market data publisher is not taking it. At 10000 ms the venue stops.
+planckd: WARNING: the journal's disk has not answered a sync for 5003 ms. At 10000 ms the venue stops.
+```
+
+At the limit it says what is stuck and stops, with exit status 1:
+
+```
+planckd: SHARD 1 IS STUCK. For 10004 ms it has not been able to hand over its market data, because the market data publisher is not taking it. The venue is stopping.
+planckd: THE JOURNAL'S DISK IS STUCK. A sync has not been answered for 10001 ms. The venue is stopping.
+planckd: if the venue has not stopped in 5 seconds it exits as it stands
+```
+
+| It says | Look at |
+|---------|---------|
+| its reports, the order entry gateway | The gateway's thread: is it running, and on a CPU of its own? With `--durable`, the disk first: reports wait for it. |
+| its market data, the market data publisher | The publisher's thread. With `--durable`, the disk first. |
+| its journal records, the journal recorder | The disk. The recorder is waiting on it, and the next line will say so. |
+| the journal's disk | The device under `--journal`: full, failing, or a network mount that has gone away. |
+
+A wait is counted from the last message that went out, so a consumer that
+is slow does not trip this, only one that has stopped. Other shards go on
+trading until the venue stops, and clients of the stuck one are answered
+`Busy`.
+
+Then restart it. With `--journal` the venue comes back as the journal has
+it. A command a shard was in the middle of when it was told to give up
+was never recorded and never reported, so it did not happen.
+
+`--stall-limit 0` turns this off, and the venue waits for as long as it
+takes. That is the old behaviour and suits a test that stops the venue in
+a debugger. What the right limit is for a real disk is not known (W-122).
 
 ## Journal and restart
 

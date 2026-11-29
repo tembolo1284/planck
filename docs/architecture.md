@@ -254,9 +254,34 @@ replay, and to anything that drives a shard on a single thread (W-25).
 
 **Backpressure.** If the report, market or journal ring is full, the shard
 stops taking commands. Its command ring then fills, and the gateway starts
-answering Busy. Nothing is dropped anywhere. A consumer that is dead, not
-just slow, stalls the shard for good, and after 2^34 spins the process
-aborts (W-21).
+answering Busy. Nothing is dropped anywhere.
+
+**A consumer that has died** leaves the shard waiting for good, and that
+must not look like a venue that is merely quiet (S-42). So a shard says
+when it is waiting and for which ring: `stalled_since()` and
+`stalled_on()`, readable from any thread. The time is counted from the
+last message that went out, so a consumer that is slow keeps setting it
+back and only one that has stopped lets it run. The recorder says the
+same of a sync the disk has not answered: `syncing_since()`. `planckd`
+looks at both ten times a second. At half of `--stall-limit` it warns, and
+at the limit it names the shard, the ring and who should have been taking
+from it, and stops with exit status 1.
+
+A shard that is waiting between commands sees the stop flag like any
+other. One that is waiting inside a command, because that one command
+made more messages than the stage holds, does not, and has to be told:
+`abandon()`. It drops what the command had left to say, journals nothing
+more and handles nothing more. Nobody was told of that command and no
+record says it happened, so a restart finds a venue in which it never
+did. If a thread cannot be stopped at all, because it is the one inside
+the hung sync, the venue exits five seconds later regardless.
+
+One shard waiting does not hold up another. Their rings are their own,
+and the gateway answers Busy only for the symbols of the shard that is
+stuck.
+
+A library user who watches nothing still has the old backstop: after 2^34
+spins inside a command the process aborts.
 
 **Timestamps.** One clock reading per command, shared by every message that
 command causes (D-08). The clock is re-anchored to the wall clock at most

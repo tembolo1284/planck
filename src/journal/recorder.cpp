@@ -170,11 +170,14 @@ void Recorder::sync_all() noexcept {
             continue;
         }
         const std::uint64_t before = now();
-        if (const Status status = stream.writer.sync(); !ok(status)) {
-            fail(status);
+        syncing_since_.store(before | 1U, std::memory_order_release);
+        const Status synced = stream.writer.sync();
+        const std::uint64_t safe = now();
+        syncing_since_.store(0, std::memory_order_release);
+        if (!ok(synced)) {
+            fail(synced);
             return;
         }
-        const std::uint64_t safe = now();
         stream.unsynced = false;
         ++stats_.syncs;
         sync_times_.record(safe - before);

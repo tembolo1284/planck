@@ -93,6 +93,13 @@ public:
     [[nodiscard]] bool failed() const noexcept { return failed_; }
     // What that failure was.
     [[nodiscard]] core::Status error() const noexcept { return error_; }
+    // When the sync now in progress began, by the recorder's clock, or zero
+    // if none is. Any thread. A sync that the disk does not answer is not
+    // a failure the recorder can report: it is still inside the call. This
+    // is how someone else notices (S-42).
+    [[nodiscard]] std::uint64_t syncing_since() const noexcept {
+        return syncing_since_.load(std::memory_order_acquire);
+    }
     [[nodiscard]] const RecorderStats& stats() const noexcept { return stats_; }
 
     // How long each sync took, in nanoseconds: one sample for every sync of
@@ -147,6 +154,7 @@ private:
     perf::Histogram sync_times_{};
     perf::Histogram durable_times_{};
     bool failed_ = false;
+    std::atomic<std::uint64_t> syncing_since_{0};
     core::Status error_ = core::Status::Ok;
     engine::IdlePolicy idle_ = engine::IdlePolicy::Spin;
     RecorderStats stats_{};

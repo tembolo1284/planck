@@ -151,7 +151,7 @@ where it is weakest, and what is next. Ids point into
 - **Safety net:** `shard_audit_test.cpp` and `journal_replay_test.cpp`.
 - **Weakest:** W-24. About 70 of the 85 ns a command takes are spent around
   the book and have never been profiled. This is the next piece of
-  performance work. Also W-21 (a dead consumer aborts the process) and W-25
+  performance work. Also W-121 (a dead consumer stops the venue) and W-25
   (one session closing can hold the shard for as long as it has orders).
 - **Know first:** each session's list of resting orders lives in the shard,
   not the book (S-29). Anything that makes an order rest or leave the book

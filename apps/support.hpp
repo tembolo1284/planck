@@ -113,6 +113,18 @@ struct ShortText {
 // process, and return that flag. Safe to call more than once.
 [[nodiscard]] const std::atomic<bool>& stop_on_signal() noexcept;
 
+// ---- noticing that something has stopped moving ----
+
+enum class Stuck : std::uint8_t { No, Warn, Stop };
+
+// What to make of something that has been waiting since `since_ns`, or is
+// not waiting if that is zero, when it may wait `limit_ns` and no longer.
+// A limit of zero means it may wait for ever. Says Warn once, at half the
+// limit, and Stop at the limit. `warned` is the caller's memory of having
+// been warned: one for each thing watched, false to begin with.
+[[nodiscard]] Stuck stuck(std::uint64_t since_ns, std::uint64_t now_ns, std::uint64_t limit_ns,
+                          bool& warned) noexcept;
+
 }  // namespace planck::apps
 
 #endif  // PLANCK_APPS_SUPPORT_HPP

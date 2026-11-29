@@ -391,8 +391,15 @@ TEST_F(JournalRecovery, ReplayShowsTheHighestOrderIdOfEachSession) {
 // before and after.
 std::uint64_t g_now_ns = 0;
 std::uint64_t g_step_ns = 0;
+// If set, each reading also notes whether this recorder says it is in the
+// middle of a sync.
+const Recorder* g_watched = nullptr;
+std::vector<std::uint64_t> g_syncing_seen;
 std::uint64_t test_clock() noexcept {
     const std::uint64_t now = g_now_ns;
+    if (g_watched != nullptr) {
+        g_syncing_seen.push_back(g_watched->syncing_since());
+    }
     g_now_ns += g_step_ns;
     return now;
 }
@@ -574,6 +581,32 @@ TEST_F(JournalTimes, TheTimeASyncTakesIsMeasuredAndIsPartOfTheWait) {
     EXPECT_EQ(recorder.durable_times().count(), 1U);
     EXPECT_EQ(recorder.durable_times().max(), 3 * kMilli)
         << "the wait ends when the sync has finished, not when it starts";
+}
+
+TEST_F(JournalTimes, ARecorderInsideASyncSaysSoAndSinceWhen) {
+    // A disk that does not answer leaves the recorder inside the call, where
+    // it can report nothing. Somebody else has to be able to see it there.
+    ASSERT_EQ(run_.start(dir_.path(), journaling_shard(), core::Nanos{0}), Status::Ok);
+    const Recorder& recorder = *run_.recorder;
+    EXPECT_EQ(recorder.syncing_since(), 0U);
+    g_step_ns = kMilli;
+    g_syncing_seen.clear();
+    g_watched = &recorder;
+    command();
+    ASSERT_EQ(run_.recorder->poll(), 1U);
+    g_watched = nullptr;
+    g_step_ns = 0;
+    ASSERT_EQ(recorder.stats().syncs, 1U);
+
+    // The clock is read as the pass starts, to see whether a sync is due,
+    // before the sync, and when it has come back. Only at the last of those
+    // was the recorder inside it, and it had been since the one before.
+    ASSERT_EQ(g_syncing_seen.size(), 4U);
+    EXPECT_EQ(g_syncing_seen[0], 0U);
+    EXPECT_EQ(g_syncing_seen[1], 0U);
+    EXPECT_EQ(g_syncing_seen[2], 0U);
+    EXPECT_EQ(g_syncing_seen[3], (g_now_ns - 2 * kMilli) | 1U);
+    EXPECT_EQ(recorder.syncing_since(), 0U) << "the sync came back, and it still says it is in one";
 }
 
 TEST_F(JournalTimes, RecordsTakenCloseTogetherAreTimedFromTheEarliest) {

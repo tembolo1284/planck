@@ -55,7 +55,7 @@ for configuration in "${configurations[@]}"; do
         echo "ok      $((SECONDS - started))s   ${summary}   ${used}"
     else
         echo "FAILED  $((SECONDS - started))s"
-        grep -E 'error:|\*\*\*Failed|\*\*\*Timeout|tests failed|build.sh:' "$log" | head -n 20 | sed 's/^/    /'
+        grep -E 'error:|CMake Error|FATAL: |\*\*\*Failed|\*\*\*Timeout|tests failed|build.sh:' "$log" | head -n 20 | sed 's/^/    /'
         echo "    full log: $log"
         failed=$((failed + 1))
         continue

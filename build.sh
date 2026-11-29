@@ -148,6 +148,17 @@ case "$kind" in
     release|debug|checked|asan|tsan) ;;
     *) die "build kind must be release, debug, checked, asan or tsan, not '$kind'" ;;
 esac
+
+# ThreadSanitizer wants the address space laid out the way it expects. Newer
+# kernels randomise it more than an older compiler's sanitizer can take, and
+# a test then dies at once with "unexpected memory mapping", sometimes while
+# the build is still asking it for its list of tests. With randomisation
+# off for the build and the tests it always fits.
+steady=()
+if [ "$kind" = "tsan" ] && command -v setarch >/dev/null 2>&1 &&
+   setarch "$(uname -m)" -R true 2>/dev/null; then
+    steady=(setarch "$(uname -m)" -R)
+fi
 if [ -n "$jobs" ] && ! [[ "$jobs" =~ ^[1-9][0-9]*$ ]]; then
     die "--jobs needs a number, not '$jobs'"
 fi
@@ -241,7 +252,7 @@ build() {
         arguments+=(-- "${extra[@]}")
     fi
     say "building ${preset}${target:+ (${target})} with ${jobs} jobs"
-    cmake "${arguments[@]}"
+    ${steady[@]+"${steady[@]}"} cmake "${arguments[@]}"
 }
 
 run_tests() {
@@ -255,7 +266,7 @@ run_tests() {
     [ -n "$label" ] && arguments+=(-L "$label")
     [ ${#extra[@]} -gt 0 ] && arguments+=("${extra[@]}")
     say "testing ${preset}"
-    ctest "${arguments[@]}"
+    ${steady[@]+"${steady[@]}"} ctest "${arguments[@]}"
 }
 
 clean() {

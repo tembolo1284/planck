@@ -1,3 +1,6 @@
+#include <chrono>
+#include <thread>
+#include <atomic>
 #include <gtest/gtest.h>
 
 #include <cstdint>
@@ -898,6 +901,181 @@ TEST_F(ShardTest, AReplayedCloseCancelsTheSameOrdersAndTellsNobody) {
 
     replay(make_all_sessions_closed());
     EXPECT_EQ(shard_->store().in_use(), 0U);
+}
+
+// ---- a shard that cannot hand over its output ----
+
+// Send orders with nobody taking one kind of output until the shard stops
+// taking commands. Returns how many it handled.
+template <typename Drain>
+std::size_t fill_until_stuck(Shard& shard, std::uint64_t& next_id, Drain&& drain) {
+    std::size_t handled = 0;
+    for (int i = 0; i < 100'000; ++i) {
+        if (!shard.commands().try_push(new_order(1, 3, Side::Buy, 950, 1, next_id))) {
+            break;  // the shard has stopped taking them, and its ring is full
+        }
+        ++next_id;
+        handled += shard.poll();
+        drain();
+    }
+    return handled;
+}
+
+TEST_F(ShardTest, AShardThatIsNotWaitingSaysSo) {
+    EXPECT_EQ(shard_->stalled_since(), 0U);
+    EXPECT_FALSE(shard_->gave_up());
+    submit(new_order(1, 3, Side::Buy, 950, 1, 1));
+    EXPECT_EQ(shard_->stalled_since(), 0U);
+}
+
+TEST_F(ShardTest, AShardThatCannotHandOverItsMarketDataSaysSoAndSinceWhen) {
+    ShardConfig config = small_shard();
+    config.market_ring_capacity = static_cast<std::uint32_t>(Shard::kStageCapacity);
+    config.command_ring_capacity = 16;
+    start(config);
+    const std::uint64_t before = sys::monotonic_now().raw();
+    const std::size_t handled = fill_until_stuck(*shard_, next_client_id_, [this] {
+        shard_->reports().drain(1U << 20, [](const Report&) noexcept {});
+    });
+    EXPECT_GT(handled, Shard::kStageCapacity / 2);
+    EXPECT_LT(handled, 10'000U) << "it never stopped taking commands";
+
+    const std::uint64_t since = shard_->stalled_since();
+    ASSERT_NE(since, 0U);
+    EXPECT_GE(since, before);
+    EXPECT_LE(since, sys::monotonic_now().raw() | 1U);
+    EXPECT_EQ(shard_->stalled_on(), Shard::Output::Market);
+    // Waiting longer does not move the time it began.
+    EXPECT_EQ(shard_->poll(), 0U);
+    EXPECT_EQ(shard_->stalled_since(), since);
+
+    // Once somebody takes what was waiting, it is over: at once, before
+    // anything else has moved.
+    collect();
+    EXPECT_TRUE(shard_->try_finish());
+    EXPECT_EQ(shard_->stalled_since(), 0U) << "market data went out, and that was not progress";
+    EXPECT_GT(shard_->poll(), 0U);
+    collect();
+    static_cast<void>(shard_->poll());
+    collect();
+    static_cast<void>(shard_->poll());
+    EXPECT_EQ(shard_->stalled_since(), 0U);
+}
+
+TEST_F(ShardTest, AShardThatCannotHandOverItsReportsSaysWhich) {
+    ShardConfig config = small_shard();
+    config.report_ring_capacity = static_cast<std::uint32_t>(Shard::kStageCapacity);
+    config.command_ring_capacity = 16;
+    start(config);
+    static_cast<void>(fill_until_stuck(*shard_, next_client_id_, [this] {
+        shard_->market().drain(1U << 20, [](const MarketEvent&) noexcept {});
+    }));
+    ASSERT_NE(shard_->stalled_since(), 0U);
+    EXPECT_EQ(shard_->stalled_on(), Shard::Output::Reports);
+    collect();
+    EXPECT_TRUE(shard_->try_finish());
+    EXPECT_EQ(shard_->stalled_since(), 0U) << "reports went out, and that was not progress";
+    for (int i = 0; i < 4; ++i) {
+        collect();
+        static_cast<void>(shard_->poll());
+    }
+    EXPECT_EQ(shard_->stalled_since(), 0U);
+}
+
+TEST_F(ShardTest, AShardThatCannotHandOverItsJournalSaysWhich) {
+    ShardConfig config = small_shard();
+    config.journal_ring_capacity = 16;
+    config.command_ring_capacity = 16;
+    start(config);
+    static_cast<void>(fill_until_stuck(*shard_, next_client_id_, [this] { collect(); }));
+    ASSERT_NE(shard_->stalled_since(), 0U);
+    EXPECT_EQ(shard_->stalled_on(), Shard::Output::Journal);
+    // The commands that queued up behind it fill the journal's ring again
+    // as fast as it is emptied, so keep taking until they are all through.
+    for (int i = 0; i < 10; ++i) {
+        static_cast<void>(drain_journal(*shard_));
+        static_cast<void>(shard_->poll());
+        collect();
+    }
+    EXPECT_EQ(shard_->stalled_since(), 0U);
+}
+
+TEST_F(ShardTest, AConsumerThatIsOnlySlowIsNotOneThatHasStopped) {
+    ShardConfig config = small_shard();
+    config.market_ring_capacity = static_cast<std::uint32_t>(Shard::kStageCapacity);
+    config.command_ring_capacity = 16;
+    start(config);
+    static_cast<void>(fill_until_stuck(*shard_, next_client_id_, [this] {
+        shard_->reports().drain(1U << 20, [](const Report&) noexcept {});
+    }));
+    const std::uint64_t first = shard_->stalled_since();
+    ASSERT_NE(first, 0U);
+    std::this_thread::sleep_for(std::chrono::milliseconds(3));
+
+    // The consumer takes one message. That is all the shard needs to hand
+    // over nothing, but something moved, and the wait is counted from then.
+    MarketEvent one;
+    ASSERT_TRUE(shard_->market().try_pop(one));
+    shard_->reports().drain(1U << 20, [](const Report&) noexcept {});
+    static_cast<void>(shard_->poll());
+    shard_->market().drain(1U << 20, [](const MarketEvent&) noexcept {});
+    shard_->reports().drain(1U << 20, [](const Report&) noexcept {});
+    static_cast<void>(fill_until_stuck(*shard_, next_client_id_, [this] {
+        shard_->reports().drain(1U << 20, [](const Report&) noexcept {});
+    }));
+    const std::uint64_t second = shard_->stalled_since();
+    ASSERT_NE(second, 0U);
+    EXPECT_GT(second, first + 2'000'000) << "the wait was not counted afresh after progress";
+}
+
+// One order that sweeps more resting orders than the stage holds, with
+// nobody taking the reports: the shard waits inside the command. Only
+// being told to give up gets it out.
+TEST_F(ShardTest, AShardStuckInsideACommandGivesUpWhenToldTo) {
+    ShardConfig config = small_shard();
+    config.report_ring_capacity = static_cast<std::uint32_t>(Shard::kStageCapacity);
+    start(config);
+    const auto resting = static_cast<std::uint32_t>(3 * Shard::kStageCapacity);
+    for (std::uint32_t i = 0; i < resting; ++i) {
+        submit(new_order(1, 3, Side::Sell, 1000, 1, next_client_id_++));
+    }
+    ASSERT_EQ(shard_->store().in_use(), resting);
+    const std::uint64_t commands_before = shard_->stats().commands;
+
+    std::atomic<bool> returned{false};
+    std::thread watcher([this, &returned] {
+        // What a venue's main thread does: see that it is stuck, and say so.
+        for (int i = 0; i < 20'000 && shard_->stalled_since() == 0; ++i) {
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        }
+        EXPECT_NE(shard_->stalled_since(), 0U);
+        EXPECT_EQ(shard_->stalled_on(), Shard::Output::Reports);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        EXPECT_FALSE(returned.load()) << "it got out by itself: the test shows nothing";
+        shard_->abandon();
+    });
+    ASSERT_TRUE(shard_->commands().try_push(new_order(2, 3, Side::Buy, 1000, resting, 1)));
+    static_cast<void>(shard_->poll());
+    returned.store(true);
+    watcher.join();
+
+    EXPECT_TRUE(shard_->gave_up());
+    EXPECT_EQ(shard_->stats().commands, commands_before + 1);
+    // And it takes nothing more, whatever room appears.
+    collect();
+    ASSERT_TRUE(shard_->commands().try_push(new_order(3, 3, Side::Buy, 950, 1, 1)));
+    EXPECT_EQ(shard_->poll(), 0U);
+    EXPECT_EQ(shard_->stats().commands, commands_before + 1);
+}
+
+TEST_F(ShardTest, AShardToldToGiveUpWhileNotStuckCarriesOn) {
+    // abandon() is for a shard that is waiting. One that is not never
+    // looks, so a venue that stops for another shard's sake loses nothing
+    // here that its stop flag would not also lose.
+    shard_->abandon();
+    submit(new_order(1, 3, Side::Buy, 950, 1, 1));
+    EXPECT_EQ(reports_.size(), 1U);
+    EXPECT_FALSE(shard_->gave_up());
 }
 
 }  // namespace

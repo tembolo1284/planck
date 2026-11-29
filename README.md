@@ -22,7 +22,7 @@ on real hardware yet, and several product decisions are still open. Read
 | Compilers | GCC 13 or later, Clang 18 or later |
 | Platform | Linux on x86-64. AArch64 paths exist and are untested. |
 | Build | CMake 3.25 or later with Ninja, driven by `./build.sh` |
-| Tests | 452, in ten build configurations |
+| Tests | 466, in ten build configurations |
 | Size | about 7,700 lines of library, 7,900 of tests |
 
 ## Quick start
@@ -138,6 +138,8 @@ What the venue does today:
   from the journal (S-41).
 - **Stops if it cannot record.** A venue whose journal fails shuts down
   instead of trading on unrecorded (S-37).
+- **Says what is stuck.** If a thread or the disk stops taking a shard's
+  output, the venue names it and stops, where it used to hang (S-42).
 - **Publishes market data** over UDP with gap recovery by retransmission.
 
 What it does not do yet, most serious first. The full list, with ten to

@@ -45,7 +45,7 @@ Two compilers times five kinds. Each gets its own directory,
 | `debug` | `-O0 -g` | checked | Stepping through in a debugger. |
 | `checked` | `-O2 -g` | checked | Running the tests. |
 | `asan` | `-O2 -g` | checked | Memory errors and undefined behaviour. |
-| `tsan` | `-O2 -g` | checked | Data races. |
+| `tsan` | `-O2 -g` | checked | Data races. Built and tested with address space randomisation off (`setarch -R`), where that is allowed: an older compiler's ThreadSanitizer cannot start under a newer kernel's without it. |
 
 **Contracts** are `PLANCK_EXPECT`, `PLANCK_ENSURE` and `PLANCK_ASSERT`
 (see `include/planck/core/contract.hpp`). "Checked" tests each one at run

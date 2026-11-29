@@ -166,5 +166,41 @@ TEST(FormatEndpoint, IsDottedQuadAndPort) {
     EXPECT_STREQ(format_endpoint({0xFFFFFFFFU, 65535}).c_str(), "255.255.255.255:65535");
 }
 
+TEST(Stuck, NothingWaitingIsNotStuck) {
+    bool warned = false;
+    EXPECT_EQ(stuck(0, 5'000, 1'000, warned), Stuck::No);
+    EXPECT_FALSE(warned);
+}
+
+TEST(Stuck, WarnsOnceAtHalfTheLimitAndStopsAtTheLimit) {
+    bool warned = false;
+    EXPECT_EQ(stuck(100, 100 + 499, 1'000, warned), Stuck::No);
+    EXPECT_EQ(stuck(100, 100 + 500, 1'000, warned), Stuck::Warn);
+    EXPECT_TRUE(warned);
+    EXPECT_EQ(stuck(100, 100 + 600, 1'000, warned), Stuck::No) << "it was warned of already";
+    EXPECT_EQ(stuck(100, 100 + 999, 1'000, warned), Stuck::No);
+    EXPECT_EQ(stuck(100, 100 + 1'000, 1'000, warned), Stuck::Stop);
+    EXPECT_EQ(stuck(100, 100 + 9'000, 1'000, warned), Stuck::Stop) << "and goes on saying so";
+}
+
+TEST(Stuck, AWaitThatEndsIsForgottenAndTheNextIsWarnedOfAfresh) {
+    bool warned = false;
+    EXPECT_EQ(stuck(100, 700, 1'000, warned), Stuck::Warn);
+    EXPECT_EQ(stuck(0, 800, 1'000, warned), Stuck::No);
+    EXPECT_FALSE(warned);
+    EXPECT_EQ(stuck(900, 1'500, 1'000, warned), Stuck::Warn);
+}
+
+TEST(Stuck, WithNoLimitNothingIsEverStuck) {
+    bool warned = false;
+    EXPECT_EQ(stuck(100, 1'000'000'000'000, 0, warned), Stuck::No);
+    EXPECT_FALSE(warned);
+}
+
+TEST(Stuck, AClockThatSaysTheWaitHasNotBegunIsNotBelieved) {
+    bool warned = false;
+    EXPECT_EQ(stuck(5'000, 4'000, 1'000, warned), Stuck::No);
+}
+
 }  // namespace
 }  // namespace planck::apps

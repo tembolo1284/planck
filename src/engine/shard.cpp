@@ -221,7 +221,7 @@ std::size_t Shard::poll(std::size_t max_commands) noexcept {
     PLANCK_EXPECT(initialised());
 
     std::size_t handled = 0;
-    while (handled < max_commands) {
+    while (handled < max_commands && !gave_up_) {
         // Finish the previous command and publish its messages before
         // taking another. If a consumer is behind, stop here and let the
         // backlog show upstream.
@@ -236,7 +236,12 @@ std::size_t Shard::poll(std::size_t max_commands) noexcept {
         handle(command, 0);
         ++handled;
     }
-    static_cast<void>(try_finish());
+    if (gave_up_) [[unlikely]] {
+        return handled;
+    }
+    if (!try_finish()) {
+        note_stall(waiting_on());
+    }
     if (handled == 0) {
         refresh_clock();
     }
@@ -584,16 +589,22 @@ void Shard::publish(const T& message) noexcept {
 bool Shard::try_flush() noexcept {
     PLANCK_EXPECT(report_count_ <= kStageCapacity && market_count_ <= kStageCapacity);
 
+    // Anything that goes is progress: a consumer that is slow is not one
+    // that has stopped, and the wait is counted from the last time
+    // something moved.
     if (report_count_ != 0 &&
         reports_.try_push_all(std::span<const Report>{report_stage_.data(), report_count_})) {
         report_count_ = 0;
+        clear_stall();
     }
     if (market_count_ != 0 &&
         market_.try_push_all(std::span<const MarketEvent>{market_stage_.data(), market_count_})) {
         market_count_ = 0;
+        clear_stall();
     }
     if (journal_pending_ && journal_.try_push(journal_entry_)) {
         journal_pending_ = false;
+        clear_stall();
     }
     return report_count_ == 0 && market_count_ == 0 && !journal_pending_;
 }
@@ -602,26 +613,59 @@ void Shard::flush_reports_blocking() noexcept {
     PLANCK_EXPECT(report_count_ != 0);
     const std::span<const Report> staged{report_stage_.data(), report_count_};
     std::uint64_t spins = 0;
-    while (!reports_.try_push_all(staged)) {
+    while (!gave_up_ && !reports_.try_push_all(staged)) {
+        note_stall(Output::Reports);
+        if (told_to_give_up()) {
+            break;
+        }
         idle();
         ++spins;
         PLANCK_VERIFY(spins < kMaxStallSpins);
     }
     stats_.stalls += (spins != 0) ? 1U : 0U;
     report_count_ = 0;
+    clear_stall();
 }
 
 void Shard::flush_market_blocking() noexcept {
     PLANCK_EXPECT(market_count_ != 0);
     const std::span<const MarketEvent> staged{market_stage_.data(), market_count_};
     std::uint64_t spins = 0;
-    while (!market_.try_push_all(staged)) {
+    while (!gave_up_ && !market_.try_push_all(staged)) {
+        note_stall(Output::Market);
+        if (told_to_give_up()) {
+            break;
+        }
         idle();
         ++spins;
         PLANCK_VERIFY(spins < kMaxStallSpins);
     }
     stats_.stalls += (spins != 0) ? 1U : 0U;
     market_count_ = 0;
+    clear_stall();
+}
+
+void Shard::note_stall(Output output) noexcept {
+    if (stalled_) {
+        return;  // already said, and since when
+    }
+    stalled_ = true;
+    stalled_on_.store(output, std::memory_order_release);
+    // Never zero, which means "not waiting".
+    stalled_since_.store(sys::monotonic_now().raw() | 1U, std::memory_order_release);
+}
+
+bool Shard::told_to_give_up() noexcept {
+    if (!abandon_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    // What is staged is dropped by the caller, and nothing after it is
+    // kept either: not the rest of this command's messages, and not its
+    // journal entry. Nobody was told of it and no record says it happened.
+    gave_up_ = true;
+    journal_pending_ = false;
+    gave_up_seen_.store(true, std::memory_order_release);
+    return true;
 }
 
 void Shard::refresh_clock() noexcept {

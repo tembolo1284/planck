@@ -182,4 +182,22 @@ const std::atomic<bool>& stop_on_signal() noexcept {
     return g_stop;
 }
 
+Stuck stuck(std::uint64_t since_ns, std::uint64_t now_ns, std::uint64_t limit_ns,
+            bool& warned) noexcept {
+    if (since_ns == 0 || limit_ns == 0 || now_ns <= since_ns) {
+        // Not waiting, or allowed to. The next wait is warned of afresh.
+        warned = (since_ns == 0) ? false : warned;
+        return Stuck::No;
+    }
+    const std::uint64_t waited = now_ns - since_ns;
+    if (waited >= limit_ns) {
+        return Stuck::Stop;
+    }
+    if (waited >= limit_ns / 2 && !warned) {
+        warned = true;
+        return Stuck::Warn;
+    }
+    return Stuck::No;
+}
+
 }  // namespace planck::apps
