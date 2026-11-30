@@ -1,6 +1,6 @@
 # Testing
 
-492 tests. This page says how to run them, what each group proves, and what
+509 tests. This page says how to run them, what each group proves, and what
 is expected of new code.
 
 ## Running
@@ -39,13 +39,13 @@ Each test has a label. `-L` selects by it.
 |-------|------:|------------|----------|
 | `unit` | 283 | One module at a time, deterministic, fast | `planck_unit_tests`, `planck_apps_tests`, `planck_bench_tests` |
 | `property` | 33 | Random runs against an independent model | `planck_property_tests` |
-| `integration` | 148 | More than one thread, or real sockets on loopback | `planck_integration_tests` |
+| `integration` | 164 | More than one thread, or real sockets on loopback | `planck_integration_tests` |
 | `capi` | 21 | The C library, from C++, C and Python | `planck_capi_tests`, `planck_capi_smoke`, two scripts |
-| `e2e` | 3 | The programs as separate processes | `apps_smoke.sh`, `replication_smoke.sh`, `bench_smoke.sh` |
+| `e2e` | 4 | The programs as separate processes | `apps_smoke.sh`, `replication_smoke.sh`, `standby_wait_smoke.sh`, `bench_smoke.sh` |
 | `tools` | 3 | The scripts and the house rules | `scripts_smoke.sh`, `check_style.py`, `test_tools.py` |
 | `rust` | 1 | The Rust codec in `rust/planck-wire`, run through `cargo test` | `cargo`. Left out where there is none. |
 
-Sanitizer builds run 491, because the Python test of the C library is
+Sanitizer builds run 508, because the Python test of the C library is
 skipped there. So does a machine without Python's `cffi`. A machine
 without `cargo` runs one fewer again.
 
@@ -113,6 +113,14 @@ and the test checks that a wrong token and an unlisted client are turned
 away. Last, it opens a connection by hand, logs in and rests an order byte
 by byte, and then says nothing: the venue must drop it and cancel the
 order, while a real client that is merely quiet stays.
+`replication_smoke.sh` runs a venue and its standby, kills the venue,
+promotes the standby and checks the feed and the reports on the new
+venue. `standby_wait_smoke.sh` does it with answers waiting for the
+standby: no standby, no answer. It freezes the standby, kills the venue
+with an order unanswered, and checks that the promoted venue knows
+everything a client was told. Then a venue with no patience must stop
+when its standby stays away, and one with patience must go on alone, say
+so, and wait again when the standby is back.
 `bench_smoke.sh` runs both benchmark programs and
 checks that their figures add up.
 
@@ -135,7 +143,7 @@ at a time in a private copy of the repository, rebuilds, and confirms that
 a test fails.
 
 ```bash
-tools/seeded_bugs.py                # all 312, about 145 minutes on two CPUs
+tools/seeded_bugs.py                # all 347, about 160 minutes on two CPUs
 tools/seeded_bugs.py --only capi    # the ones whose label matches
 tools/seeded_bugs.py --list
 ```
@@ -157,7 +165,7 @@ the bug back. `tools_selftest` checks on every test run that each entry's
 pattern still occurs exactly once in the source, so the catalogue cannot
 silently rot.
 
-The catalogue is lopsided: 39 of its 312 entries are in `capi/` and `bench/`,
+The catalogue is lopsided: 39 of its 347 entries are in `capi/` and `bench/`,
 12 are from the session work in `gateway/`, 24 are for cancel on disconnect
 15 for heartbeats and silence and 37 for report recovery and repeated
 orders (W-51). Backfilling the older modules is open work.

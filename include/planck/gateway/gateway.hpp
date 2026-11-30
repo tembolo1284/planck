@@ -85,10 +85,11 @@ struct GatewayConfig {
     std::span<const engine::ReplayedReports* const> replayed{};
 
     // Tell no client anything a shard did until the command that caused it
-    // is safe on disk: hold each report until Shard::durable() has reached
-    // it. Every shard must then be journaling, with a recorder running, or
-    // nothing would ever be sent. Rejects the gateway makes itself are not
-    // held: no shard did anything.
+    // is safe: hold each report until Shard::committed() has reached it.
+    // Safe means on disk, unless the shard's commit rule says a standby
+    // must have it (S-44). Every shard must then be journaling, with a
+    // recorder running, or nothing would ever be sent. Rejects the gateway
+    // makes itself are not held: no shard did anything.
     bool hold_until_durable = false;
 
     // Who may log in. If null, any client id from 1 to 65,535 may, and the

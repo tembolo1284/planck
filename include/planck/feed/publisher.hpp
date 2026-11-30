@@ -52,8 +52,9 @@ struct PublisherConfig {
     core::Nanos heartbeat_interval{1'000'000'000};
     std::uint8_t multicast_ttl = 1;
 
-    // Publish nothing a shard did until the command that caused it is safe
-    // on disk: hold each event until Shard::durable() has reached it. Every
+    // Publish nothing a shard did until the command that caused it is
+    // safe: hold each event until Shard::committed() has reached it, which
+    // means on disk unless the shard's commit rule says otherwise. Every
     // shard must then be journaling, with a recorder running. Without this
     // a power cut can leave subscribers having seen trades that the venue,
     // rebuilt from its journal, never made.

@@ -573,9 +573,9 @@ std::size_t Gateway::route_reports() noexcept {
     for (engine::Shard* const shard : shards_) {
         // One counter read per batch. Every report in it is picked up now.
         const std::uint64_t now_tsc = (latency_ != nullptr) ? sys::tsc_now() : 0;
-        // Read once: what was durable when this pass began. A report whose
-        // command came later waits, and so does everything behind it.
-        const std::uint64_t durable = hold_until_durable_ ? shard->durable() : 0;
+        // Read once: what was committed when this pass began. A report
+        // whose command came later waits, and so does everything behind it.
+        const std::uint64_t durable = hold_until_durable_ ? shard->committed() : 0;
         bool waiting = false;
         routed += shard->reports().drain_while(
             kMaxReportsPerShard,

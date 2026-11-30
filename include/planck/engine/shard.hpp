@@ -191,6 +191,34 @@ public:
         PLANCK_EXPECT(sequence >= durable_.load(std::memory_order_relaxed));
         durable_.store(sequence, std::memory_order_release);
     }
+    // The sequence of the last command a standby is known to hold (S-44).
+    // Zero until whoever sends the journal to a standby says otherwise.
+    [[nodiscard]] std::uint64_t replicated() const noexcept {
+        return replicated_.load(std::memory_order_acquire);
+    }
+    // Any thread, but only one: the replication sender. Never goes back.
+    void note_replicated(std::uint64_t sequence) noexcept {
+        PLANCK_EXPECT(sequence >= replicated_.load(std::memory_order_relaxed));
+        replicated_.store(sequence, std::memory_order_release);
+    }
+    // Who must have a command before anyone may be told what it did: this
+    // venue's disk, a standby, or both. The disk alone unless told. Set
+    // before any thread runs.
+    void set_commit_rule(bool disk, bool standby) noexcept {
+        PLANCK_EXPECT(disk || standby);
+        commit_needs_disk_ = disk;
+        commit_needs_standby_ = standby;
+    }
+    [[nodiscard]] bool commit_needs_disk() const noexcept { return commit_needs_disk_; }
+    [[nodiscard]] bool commit_needs_standby() const noexcept { return commit_needs_standby_; }
+    // The commit boundary itself: the last command everyone who must have
+    // it has. This is what a consumer that holds things back compares
+    // with, using durable_by().
+    [[nodiscard]] std::uint64_t committed() const noexcept {
+        const std::uint64_t disk = commit_needs_disk_ ? durable() : ~std::uint64_t{0};
+        const std::uint64_t standby = commit_needs_standby_ ? replicated() : ~std::uint64_t{0};
+        return (disk < standby) ? disk : standby;
+    }
     // The journal can no longer be written. What the shard does from then
     // on is recorded nowhere, and durable() will not move again.
     [[nodiscard]] bool journal_failed() const noexcept {
@@ -379,6 +407,10 @@ private:
     // publisher's: a line of their own, away from what the shard writes.
     alignas(core::kCacheLine) std::atomic<std::uint64_t> durable_{0};
     std::atomic<bool> journal_failed_{false};
+    // Written by the replication sender's thread, read like durable_.
+    std::atomic<std::uint64_t> replicated_{0};
+    bool commit_needs_disk_ = true;
+    bool commit_needs_standby_ = false;
     // Written by the shard, or to it, only when it is stuck. Read by
     // whoever watches it.
     std::atomic<std::uint64_t> stalled_since_{0};

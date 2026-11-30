@@ -105,7 +105,10 @@ A venue started with `--durable` sends a report only once the command
 that caused it is safe on disk, and publishes nothing on the feed sooner
 either. From such a venue an `OrderAccepted` or an `Executed` is a fact
 that survives a power cut. From a venue without it, a report can be up to
-`--journal-sync` milliseconds ahead of the disk. Nothing on the wire says
+`--journal-sync` milliseconds ahead of the disk. A venue started with
+`--wait-for-standby` holds both back in the same way until a second
+machine has the command, so that what it says survives the loss of the
+venue itself. Nothing on the wire says
 which kind a venue is: ask whoever runs it. Either way the wire format is
 the same, and so is everything a client does.
 

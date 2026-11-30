@@ -310,11 +310,17 @@ Status Receiver::open(Shard& shard, const journal::FileHeader& header) noexcept 
     }
     const std::uint64_t valid = kHeaderBytes + records * kRecordBytes;
     if (size != valid) {
-        if (::ftruncate(fd, static_cast<off_t>(valid)) != 0 || ::fdatasync(fd) != 0) {
+        if (::ftruncate(fd, static_cast<off_t>(valid)) != 0) {
             return sys::status_from_errno(errno);
         }
         stats_.truncated_bytes += size - valid;
     }
+    // A standby that was killed may have left these in the kernel's hands
+    // and not on the disk. They are about to be called synced: make it so.
+    if (::fdatasync(fd) != 0) {
+        return sys::status_from_errno(errno);
+    }
+    ++stats_.syncs;
     shard.written = records;
     shard.synced = records;
     shard.last_checksum = checksum;
@@ -367,8 +373,11 @@ bool Receiver::adopt(const Frame& frame) noexcept {
         if (!say(position)) {
             return false;
         }
-        shard.acked_written = shard.written;
-        shard.acked_synced = shard.synced;
+        // Nothing said yet about what is on disk: the first acknowledgement
+        // goes as soon as the primary says go, news or not. A primary whose
+        // answers wait for this standby's disk needs to hear it.
+        shard.acked_written = kNothingSaid;
+        shard.acked_synced = kNothingSaid;
     }
     return true;
 }

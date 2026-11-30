@@ -89,6 +89,12 @@ if(TARGET planckd)
              COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/e2e/replication_smoke.sh
                      $<TARGET_FILE_DIR:planckd>)
     set_tests_properties(replication_smoke PROPERTIES LABELS e2e TIMEOUT 120)
+
+    # A venue whose answers wait for its standby, as separate processes.
+    add_test(NAME standby_wait_smoke
+             COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/e2e/standby_wait_smoke.sh
+                     $<TARGET_FILE_DIR:planckd>)
+    set_tests_properties(standby_wait_smoke PROPERTIES LABELS e2e TIMEOUT 120)
 endif()
 
 if(TARGET planck-bench)

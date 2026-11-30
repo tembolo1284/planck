@@ -529,8 +529,9 @@ shard --ring--> recorder --> shard-NN.journal
 ```
 
 - **`Sender`** runs in the primary, on a thread of its own, with
-  `planckd --replicate`. It takes nothing from the shards and one number a
-  shard from the recorder: `Recorder::written()`, how many records of the
+  `planckd --replicate`. Unless answers wait for the standby (below) it
+  takes nothing from the shards, and one number a shard from the
+  recorder: `Recorder::written()`, how many records of the
   file are whole. It reads the file up to there and sends the records as
   they are. The file is the buffer. A standby that is slow, or away for an
   hour, is behind, and nothing fills up.
@@ -556,9 +557,42 @@ shard --ring--> recorder --> shard-NN.journal
   not the order entry protocol, shares no version number with it, and no
   client ever speaks it.
 
+**Answers that wait for the standby (S-44).** With
+`planckd --wait-for-standby` the commit boundary has a second mark.
+
+```
+shard.durable()      moved by the recorder, after each sync
+shard.replicated()   moved by the Sender, as the standby acknowledges
+shard.committed()    whichever of those the commit rule needs, the lower
+```
+
+- The gateway and the publisher hold reports and market data until
+  `committed()` has reached the command that caused them. They did this
+  already for `--durable`. Only what they compare with has changed.
+- **The commit rule** is set on each shard before any thread runs: the
+  disk (`--durable`), the standby (`--wait-for-standby`), or both. The
+  default is the disk alone, which is what `durable()` always meant.
+- `received` moves the mark to what the standby has written to its file.
+  `disk` moves it to what the standby has synced. The standby says both in
+  every acknowledgement, and says them once as soon as it is told to go,
+  news or not.
+- The shard still never waits. A standby that is away holds answers
+  back, not matching, until a ring fills.
+- **Patience.** The `Sender` notes everything written at one moment and
+  times how long the standby takes to have all of it. Past
+  `--standby-patience` the venue goes on alone: the mark follows what is
+  written, and people are told things the standby may not hold. Alone,
+  with a standby attached, the same question is put the other way round:
+  once the standby has had everything written at one moment within the
+  patience, it is waited for again. With no patience the wait has no
+  end, and `planckd` stops the venue at `--stall-limit`, as it does for
+  anything else that is stuck (S-42).
+- What a venue was rebuilt from is not waited for. Nobody is waiting to
+  hear about it.
+
 What this does not yet do is in the replication plan in `decisions.md`:
-answers do not wait for the standby (R2), taking over means a replay
-(R3), and nothing stops an old primary from coming back (R4).
+taking over means a replay (R3), and nothing stops an old primary from
+coming back (R4).
 
 ### apps, bench, capi
 

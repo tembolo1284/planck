@@ -59,6 +59,10 @@ struct Primary {
     std::string directory;
     std::mt19937_64 rng{3};
     std::uint64_t next_id = 1;
+    // Whether answers wait for the standby, and for how long. Set before
+    // start().
+    WaitFor wait_for = WaitFor::Nothing;
+    core::Nanos patience{0};
 
     static engine::ShardConfig config(std::uint8_t id) {
         engine::ShardConfig made = test::small_shard();
@@ -77,6 +81,9 @@ struct Primary {
                 return status;
             }
             pointers[i] = shards[i].get();
+            if (wait_for != WaitFor::Nothing) {
+                shards[i]->set_commit_rule(true, true);
+            }
             fingerprints[i] = journal::fingerprint(made);
             journal::Path path;
             if (const Status status = journal::shard_path(where, ids[i], path);
@@ -107,6 +114,11 @@ struct Primary {
         sender_config.shards = ids;
         sender_config.recorder = recorder.get();
         sender_config.clock = test_clock;
+        sender_config.wait_for = wait_for;
+        sender_config.patience = patience;
+        if (wait_for != WaitFor::Nothing) {
+            sender_config.commit = pointers;
+        }
         sender = std::make_unique<Sender>();
         if (const Status status = sender->init(sender_config); status != Status::Ok) {
             return status;
@@ -790,6 +802,379 @@ TEST_F(ReplicationImpostor, AnythingElseEndsTheLinkAndTheStandbyTriesAgain) {
 
 // ---- the two ends, each as it starts ----
 
+// ---- answers that wait for the standby (S-44) ----
+
+TEST(ReplicationCommit, TheBoundaryIsWhicheverOfThoseWhoMustHaveItIsBehind) {
+    engine::Shard shard;
+    ASSERT_EQ(shard.init(Primary::config(1)), Status::Ok);
+    // The disk alone, unless told.
+    EXPECT_TRUE(shard.commit_needs_disk());
+    EXPECT_FALSE(shard.commit_needs_standby());
+    shard.note_durable(5);
+    shard.note_replicated(3);
+    EXPECT_EQ(shard.durable(), 5U);
+    EXPECT_EQ(shard.replicated(), 3U);
+    EXPECT_EQ(shard.committed(), 5U);
+
+    shard.set_commit_rule(true, true);
+    EXPECT_EQ(shard.committed(), 3U);
+    shard.note_replicated(9);
+    EXPECT_EQ(shard.committed(), 5U);
+
+    shard.set_commit_rule(false, true);
+    EXPECT_FALSE(shard.commit_needs_disk());
+    EXPECT_TRUE(shard.commit_needs_standby());
+    EXPECT_EQ(shard.committed(), 9U);
+
+    shard.set_commit_rule(true, false);
+    EXPECT_EQ(shard.committed(), 5U);
+}
+
+class ReplicationWaiting : public ReplicationTest {
+protected:
+    // The primary again, from whatever its directory holds, with answers
+    // waiting for the standby.
+    void wait_for(WaitFor what, core::Nanos patience = core::Nanos{0}) {
+        primary_ = Primary{};
+        primary_.wait_for = what;
+        primary_.patience = patience;
+        ASSERT_EQ(primary_.start(primary_dir_.path()), Status::Ok);
+    }
+    void expect_committed_is_written() {
+        for (std::size_t i = 0; i < 2; ++i) {
+            EXPECT_GT(primary_.recorder->written(i), 0U);
+            EXPECT_EQ(primary_.shards[i]->replicated(), primary_.recorder->written(i));
+            EXPECT_EQ(primary_.shards[i]->committed(), primary_.recorder->written(i));
+        }
+    }
+    void poll_primary(int passes = 3) {
+        for (int i = 0; i < passes; ++i) {
+            static_cast<void>(primary_.recorder->poll());
+            static_cast<void>(primary_.sender->poll());
+        }
+    }
+};
+
+TEST_F(ReplicationWaiting, NothingIsCommittedUntilTheStandbyHasIt) {
+    wait_for(WaitFor::Received);
+    primary_.trade(300);
+    poll_primary();
+    for (std::size_t i = 0; i < 2; ++i) {
+        EXPECT_EQ(primary_.shards[i]->durable(), primary_.recorder->written(i));
+        EXPECT_EQ(primary_.shards[i]->replicated(), 0U);
+        EXPECT_EQ(primary_.shards[i]->committed(), 0U) << "on disk here, and nowhere else";
+    }
+    const auto receiver = standby();
+    converse(primary_, *receiver);
+    poll_primary();
+    expect_committed_is_written();
+
+    // And each further command only once the standby has that one.
+    primary_.trade(40);
+    const std::uint64_t written = primary_.recorder->written(0);
+    poll_primary();
+    EXPECT_LT(primary_.shards[0]->committed(), written);
+    converse(primary_, *receiver);
+    poll_primary();
+    expect_committed_is_written();
+    EXPECT_FALSE(primary_.sender->alone());
+    EXPECT_EQ(primary_.sender->stats().went_alone, 0U);
+}
+
+TEST_F(ReplicationWaiting, WithoutTheFlagTheStandbyMarkIsLeftAlone) {
+    const auto receiver = standby();
+    primary_.trade(200);
+    converse(primary_, *receiver);
+    for (std::size_t i = 0; i < 2; ++i) {
+        EXPECT_EQ(primary_.shards[i]->replicated(), 0U);
+        EXPECT_EQ(primary_.shards[i]->committed(), primary_.recorder->written(i));
+    }
+    EXPECT_EQ(primary_.sender->waiting_since(), 0U);
+}
+
+TEST_F(ReplicationWaiting, WhatAVenueWasRebuiltFromIsNotWaitedFor) {
+    primary_.trade(200);
+    wait_for(WaitFor::Disk);
+    poll_primary();
+    expect_committed_is_written();
+    EXPECT_EQ(primary_.sender->waiting_since(), 0U);
+}
+
+TEST_F(ReplicationWaiting, WaitingForTheStandbysDiskMeansItsDiskAndReceivedMeansItsFile) {
+    for (const WaitFor what : {WaitFor::Disk, WaitFor::Received}) {
+        SCOPED_TRACE(what == WaitFor::Disk ? "disk" : "received");
+        wait_for(what);
+        // The standby syncs once a second, and the clock stands still.
+        auto receiver = standby({}, core::Nanos{kSecond});
+        primary_.trade(100);
+        talk_for(primary_, *receiver, 400);
+        const std::uint64_t first = primary_.recorder->written(0);
+        ASSERT_EQ(receiver->synced(0), first);
+        ASSERT_EQ(primary_.shards[0]->replicated(), first);
+
+        primary_.trade(300);
+        talk_for(primary_, *receiver, 400);
+        const std::uint64_t written = primary_.recorder->written(0);
+        ASSERT_GT(written, first + 50);
+        ASSERT_EQ(receiver->written(0), written);
+        ASSERT_EQ(receiver->synced(0), first);
+        EXPECT_EQ(primary_.shards[0]->replicated(), (what == WaitFor::Disk) ? first : written);
+
+        g_now += kSecond;
+        talk_for(primary_, *receiver, 50);
+        EXPECT_EQ(primary_.shards[0]->replicated(), written);
+        receiver->finish();
+    }
+}
+
+TEST_F(ReplicationWaiting, AVenueSaysSinceWhenItsCommandsHaveWaited) {
+    wait_for(WaitFor::Received);
+    poll_primary();
+    EXPECT_EQ(primary_.sender->waiting_since(), 0U) << "nothing has been asked of it";
+
+    primary_.trade(50);
+    poll_primary();
+    const std::uint64_t began = g_now;
+    EXPECT_EQ(primary_.sender->waiting_since(), began);
+
+    // More commands, later: the wait is still that of the first.
+    g_now += 3 * kSecond;
+    primary_.trade(50);
+    poll_primary();
+    EXPECT_EQ(primary_.sender->waiting_since(), began);
+
+    // With no patience it waits for as long as it takes.
+    g_now += 3600 * kSecond;
+    poll_primary();
+    EXPECT_FALSE(primary_.sender->alone());
+    EXPECT_EQ(primary_.shards[0]->committed(), 0U);
+    EXPECT_EQ(primary_.sender->waiting_since(), began);
+
+    const auto receiver = standby();
+    converse(primary_, *receiver);
+    poll_primary();
+    EXPECT_EQ(primary_.sender->waiting_since(), 0U);
+    expect_committed_is_written();
+}
+
+TEST_F(ReplicationWaiting, WithPatienceAVenueGoesOnAloneAndWaitsAgainOnceTheStandbyIsBack) {
+    wait_for(WaitFor::Received, core::Nanos{kSecond});
+    primary_.trade(100);
+    poll_primary();
+    g_now += kSecond;  // exactly its patience is not more than its patience
+    poll_primary();
+    EXPECT_FALSE(primary_.sender->alone());
+    EXPECT_EQ(primary_.shards[0]->committed(), 0U);
+    EXPECT_NE(primary_.sender->waiting_since(), 0U);
+
+    g_now += 1;
+    poll_primary();
+    EXPECT_TRUE(primary_.sender->alone());
+    EXPECT_EQ(primary_.sender->stats().went_alone, 1U);
+    EXPECT_EQ(primary_.sender->waiting_since(), 0U) << "alone, it waits for nobody";
+    expect_committed_is_written();
+
+    // Alone, whatever is written may be told at once.
+    primary_.trade(100);
+    poll_primary();
+    expect_committed_is_written();
+    g_now += 100 * kSecond;
+    poll_primary();
+    EXPECT_EQ(primary_.sender->stats().went_alone, 1U);
+
+    // The standby arrives and catches up. From then on it is waited for.
+    const auto receiver = standby();
+    converse(primary_, *receiver);
+    poll_primary();
+    EXPECT_FALSE(primary_.sender->alone());
+    EXPECT_EQ(primary_.sender->stats().rejoined, 1U);
+    expect_same_files();
+
+    primary_.trade(40);
+    const std::uint64_t written = primary_.recorder->written(0);
+    poll_primary();
+    EXPECT_LT(primary_.shards[0]->committed(), written) << "it went on without waiting";
+    EXPECT_NE(primary_.sender->waiting_since(), 0U);
+    converse(primary_, *receiver);
+    poll_primary();
+    expect_committed_is_written();
+    EXPECT_EQ(primary_.sender->stats().went_alone, 1U);
+}
+
+TEST_F(ReplicationWaiting, AStandbyThatIsAttachedButFarBehindIsNotWaitedForYet) {
+    wait_for(WaitFor::Received, core::Nanos{kSecond});
+    primary_.trade(3 * kMaxDataRecords + 500);
+    poll_primary();
+    g_now += 2 * kSecond;
+    poll_primary();
+    ASSERT_TRUE(primary_.sender->alone());
+
+    // Attached, and told to go, but with almost none of it yet.
+    const auto receiver = standby();
+    for (int i = 0; i < 4000 && !primary_.sender->following(); ++i) {
+        talk(primary_, *receiver);
+    }
+    ASSERT_TRUE(primary_.sender->following());
+    ASSERT_LT(primary_.sender->standby_written(0) + primary_.sender->standby_written(1),
+              kMaxDataRecords);
+    EXPECT_TRUE(primary_.sender->alone());
+    primary_.trade(10);
+    poll_primary(1);
+    EXPECT_EQ(primary_.shards[0]->committed(), primary_.recorder->written(0));
+
+    converse(primary_, *receiver);
+    poll_primary();
+    EXPECT_FALSE(primary_.sender->alone());
+    expect_same_files();
+}
+
+TEST_F(ReplicationWaiting, AStandbyThatTookTooLongToCatchUpIsAskedAgain) {
+    wait_for(WaitFor::Received, core::Nanos{kSecond});
+    primary_.trade(500);
+    poll_primary();
+    g_now += 2 * kSecond;
+    poll_primary();
+    ASSERT_TRUE(primary_.sender->alone());
+
+    // It attaches, and is asked to show that it has what there is now.
+    const auto receiver = standby();
+    for (int i = 0; i < 4000 && !primary_.sender->following(); ++i) {
+        talk(primary_, *receiver);
+    }
+    ASSERT_TRUE(primary_.sender->following());
+    // Then it does nothing for two seconds, while the venue trades on:
+    // several messages' worth for each shard.
+    g_now += 2 * kSecond;
+    primary_.trade(6 * kMaxDataRecords);
+    poll_primary(1);
+    ASSERT_TRUE(primary_.sender->alone());
+
+    // Having what there was two seconds ago is not keeping up. It is
+    // waited for again only once it has what there is.
+    for (int i = 0; i < 100000 && primary_.sender->alone(); ++i) {
+        talk(primary_, *receiver);
+    }
+    ASSERT_FALSE(primary_.sender->alone());
+    for (std::size_t i = 0; i < 2; ++i) {
+        EXPECT_EQ(primary_.sender->standby_written(i), primary_.recorder->written(i))
+            << "taken back while still behind, shard " << i;
+    }
+}
+
+TEST_F(ReplicationWaiting, AStandbyThatKeepsUpNeverTriesThePatience) {
+    wait_for(WaitFor::Received, core::Nanos{kSecond});
+    const auto receiver = standby();
+    // Twenty seconds of trading, in steps of a third of a second.
+    for (int i = 0; i < 60; ++i) {
+        primary_.trade(10);
+        poll_primary(1);
+        g_now += 300'000'000;
+        converse(primary_, *receiver);
+        poll_primary(1);
+    }
+    EXPECT_EQ(primary_.sender->stats().went_alone, 0U);
+    EXPECT_FALSE(primary_.sender->alone());
+    EXPECT_EQ(primary_.sender->stats().timeouts, 0U);
+    expect_committed_is_written();
+}
+
+TEST_F(ReplicationWaiting, AStandbyThatAnswersButDoesNotKeepUpTriesThePatienceToo) {
+    wait_for(WaitFor::Disk, core::Nanos{kSecond});
+    // It takes everything and says so, and after the first batch gets
+    // none of it to its disk for a minute.
+    const auto receiver = standby({}, core::Nanos{60 * kSecond});
+    primary_.trade(20);
+    talk_for(primary_, *receiver, 400);
+    ASSERT_EQ(receiver->synced(0), primary_.recorder->written(0));
+
+    primary_.trade(100);
+    const auto pass = [&](int steps) {
+        for (int i = 0; i < steps; ++i) {
+            g_now += 300'000'000;
+            talk_for(primary_, *receiver, 20);
+        }
+    };
+    pass(8);
+    EXPECT_TRUE(primary_.sender->following()) << "it never stopped answering";
+    EXPECT_EQ(primary_.sender->standby_written(0), primary_.recorder->written(0));
+    EXPECT_LT(primary_.sender->standby_synced(0), primary_.recorder->written(0));
+    EXPECT_EQ(primary_.sender->stats().went_alone, 1U);
+    EXPECT_TRUE(primary_.sender->alone());
+    expect_committed_is_written();
+
+    // Attached all along, and still not waited for: it has not shown that
+    // it can get anything to its disk in time.
+    pass(20);
+    EXPECT_TRUE(primary_.sender->alone());
+    EXPECT_EQ(primary_.sender->stats().rejoined, 0U);
+
+    // Its minute comes round, and it is level again.
+    pass(190);
+    EXPECT_EQ(primary_.sender->standby_synced(0), primary_.recorder->written(0));
+    EXPECT_FALSE(primary_.sender->alone());
+    EXPECT_EQ(primary_.sender->stats().rejoined, 1U);
+    EXPECT_EQ(primary_.sender->stats().went_alone, 1U);
+    EXPECT_EQ(primary_.sender->stats().timeouts, 0U);
+}
+
+TEST_F(ReplicationWaiting, AStandbyThatComesBackWithLessDoesNotTakeTheMarkBack) {
+    wait_for(WaitFor::Received);
+    auto receiver = standby();
+    primary_.trade(600);
+    converse(primary_, *receiver);
+    poll_primary();
+    expect_committed_is_written();
+    const std::uint64_t told = primary_.shards[0]->committed();
+    receiver.reset();
+    g_now += 10 * kSecond;
+    poll_primary();
+    ASSERT_FALSE(primary_.sender->following());
+    EXPECT_EQ(primary_.shards[0]->committed(), told);
+
+    // Another standby, with an empty disk. Everyone has already been told
+    // about `told` commands, and that cannot be taken back.
+    test::TempDir empty;
+    ASSERT_TRUE(empty.ok());
+    ReceiverConfig config;
+    config.primary = primary_.endpoint;
+    config.directory = empty.path();
+    config.sync_interval = core::Nanos{0};
+    config.clock = test_clock;
+    Receiver second;
+    ASSERT_EQ(second.init(config), Status::Ok);
+    for (int i = 0; i < 4000 && !primary_.sender->following(); ++i) {
+        talk(primary_, second);
+        EXPECT_EQ(primary_.shards[0]->committed(), told);
+    }
+    ASSERT_TRUE(primary_.sender->following());
+    primary_.trade(30);
+    converse(primary_, second);
+    poll_primary();
+    expect_committed_is_written();
+    EXPECT_GT(primary_.shards[0]->committed(), told);
+}
+
+TEST_F(ReplicationWaiting, AStandbySaysWhatIsOnItsDiskAsSoonAsItIsToldToGo) {
+    wait_for(WaitFor::Disk);
+    auto receiver = standby();
+    primary_.trade(300);
+    converse(primary_, *receiver);
+    receiver->finish();
+    receiver.reset();
+    // The primary stops and starts again. Nothing new is written, so the
+    // standby has no news: but the primary must still hear where it is.
+    wait_for(WaitFor::Disk);
+    receiver = standby();
+    talk_for(primary_, *receiver, 400);
+    ASSERT_TRUE(primary_.sender->following());
+    EXPECT_EQ(receiver->stats().syncs, 2U) << "what it found, it must make sure of, once";
+    EXPECT_EQ(receiver->stats().records, 0U);
+    for (std::size_t i = 0; i < 2; ++i) {
+        EXPECT_EQ(primary_.sender->standby_synced(i), primary_.recorder->written(i));
+        EXPECT_EQ(primary_.sender->standby_written(i), primary_.recorder->written(i));
+    }
+}
+
 TEST(ReplicationConfig, ASenderRejectsWhatItCannotWorkWith) {
     test::TempDir dir;
     Primary primary;
@@ -816,6 +1201,42 @@ TEST(ReplicationConfig, ASenderRejectsWhatItCannotWorkWith) {
     EXPECT_EQ(init_with([](SenderConfig& c) { c.timeout = c.heartbeat; }), Status::InvalidArgument);
     EXPECT_EQ(init_with([](SenderConfig& c) { c.heartbeat = core::Nanos{0}; }),
               Status::InvalidArgument);
+}
+
+TEST(ReplicationConfig, ASenderThatAnswersWaitForNeedsTheShardsAndTheirSayso) {
+    test::TempDir dir;
+    Primary primary;
+    primary.wait_for = WaitFor::Received;
+    ASSERT_EQ(primary.start(dir.path()), Status::Ok);
+    // A shard that does not wait for a standby, among those that do.
+    engine::Shard other;
+    ASSERT_EQ(other.init(Primary::config(7)), Status::Ok);
+    const std::array<engine::Shard*, 2> mixed{primary.pointers[0], &other};
+    const std::array<engine::Shard*, 2> missing{primary.pointers[0], nullptr};
+    const auto init_with = [&primary, &dir](auto&& change) {
+        SenderConfig config;
+        config.listen = {net::kLoopback, 0};
+        config.directory = dir.path();
+        config.shards = primary.ids;
+        config.recorder = primary.recorder.get();
+        config.wait_for = WaitFor::Disk;
+        config.commit = primary.pointers;
+        change(config);
+        return std::make_unique<Sender>()->init(config);
+    };
+    EXPECT_EQ(init_with([](SenderConfig&) {}), Status::Ok);
+    EXPECT_EQ(init_with([](SenderConfig& c) { c.commit = {}; }), Status::InvalidArgument);
+    EXPECT_EQ(init_with([](SenderConfig& c) { c.commit = c.commit.first(1); }),
+              Status::InvalidArgument);
+    EXPECT_EQ(init_with([&](SenderConfig& c) { c.commit = missing; }), Status::InvalidArgument);
+    EXPECT_EQ(init_with([&](SenderConfig& c) { c.commit = mixed; }), Status::InvalidArgument)
+        << "nothing would hold that shard's answers back";
+    // And one that waits for nothing does not look at them.
+    EXPECT_EQ(init_with([](SenderConfig& c) {
+                  c.wait_for = WaitFor::Nothing;
+                  c.commit = {};
+              }),
+              Status::Ok);
 }
 
 TEST(ReplicationConfig, AReceiverRejectsWhatItCannotWorkWith) {

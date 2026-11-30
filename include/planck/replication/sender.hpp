@@ -11,12 +11,18 @@
 #include "planck/core/config.hpp"
 #include "planck/core/status.hpp"
 #include "planck/core/types.hpp"
+#include "planck/engine/shard.hpp"
 #include "planck/journal/format.hpp"
 #include "planck/journal/recorder.hpp"
 #include "planck/net/socket.hpp"
 #include "planck/replication/link.hpp"
 
 namespace planck::replication {
+
+// What a primary waits for before it lets anyone be told what a command
+// did (S-44). Received: the standby has written the command to its file.
+// Disk: the standby has forced it to its disk as well.
+enum class WaitFor : std::uint8_t { Nothing, Received, Disk };
 
 struct SenderConfig {
     // Where a standby connects. Port 0 lets the kernel choose.
@@ -30,6 +36,16 @@ struct SenderConfig {
     // for `timeout` is given up on. It may connect again.
     core::Nanos heartbeat{500'000'000};
     core::Nanos timeout{5'000'000'000};
+    // Whether answers wait for the standby. If they do, `commit` is the
+    // shards in the recorder's order, each with a commit rule that needs
+    // a standby, and this sender is what moves their standby marks.
+    WaitFor wait_for = WaitFor::Nothing;
+    std::span<engine::Shard* const> commit{};
+    // How long commands may wait for a standby that does not have them
+    // before the venue goes on alone, telling people things the standby
+    // may not hold. It waits again once the standby has caught up. Zero:
+    // it never goes on alone.
+    core::Nanos patience{0};
     // Null: the system's monotonic clock, in nanoseconds. Tests set it.
     std::uint64_t (*clock)() noexcept = nullptr;
 };
@@ -47,17 +63,26 @@ struct SenderStats {
     std::uint64_t timeouts = 0;
     std::uint64_t disconnects = 0;
     std::uint64_t protocol_errors = 0;
+    // Times the venue stopped waiting for its standby, and times it
+    // began to wait again.
+    std::uint64_t went_alone = 0;
+    std::uint64_t rejoined = 0;
 };
 
 // The primary's side of replication (S-43). It reads the journal files the
 // recorder writes, never further than the recorder says is whole, and sends
 // the records to one standby, which writes the same files.
 //
-// It shares nothing with the shards and takes nothing from the recorder but
-// a number, so a standby that is slow, absent or hostile costs the venue
-// nothing but this thread's time. A standby that falls behind is simply
-// behind: the journal file is the buffer, and it is as long as it needs
-// to be.
+// Unless answers wait for the standby, it shares nothing with the shards
+// and takes nothing from the recorder but a number, so a standby that is
+// slow, absent or hostile costs the venue nothing but this thread's time.
+// A standby that falls behind is simply behind: the journal file is the
+// buffer, and it is as long as it needs to be.
+//
+// If answers do wait (S-44), this is also what says how far they may go:
+// it moves each shard's standby mark as the standby acknowledges. Then a
+// standby that is absent or slow holds the venue's answers back, for as
+// long as `patience` allows.
 //
 // One thread. No memory is taken after init().
 class Sender {
@@ -90,6 +115,16 @@ public:
     [[nodiscard]] std::uint64_t standby_synced(std::size_t index) const noexcept {
         return shards_[index].acked_synced.load(std::memory_order_acquire);
     }
+    // Since when commands have been waiting for the standby to have them,
+    // by this sender's clock, or zero if none are. Any thread. Counted
+    // from when the commands now waiting had all been written, so a
+    // standby that keeps up never shows here for long.
+    [[nodiscard]] std::uint64_t waiting_since() const noexcept {
+        return waiting_since_.load(std::memory_order_acquire);
+    }
+    // True while the venue has given up waiting for its standby and is
+    // telling people things the standby may not hold. Any thread.
+    [[nodiscard]] bool alone() const noexcept { return alone_.load(std::memory_order_acquire); }
     [[nodiscard]] const SenderStats& stats() const noexcept { return stats_; }
 
 private:
@@ -103,6 +138,12 @@ private:
         std::atomic<std::uint64_t> acked_written{0};
         std::atomic<std::uint64_t> acked_synced{0};
         bool placed = false;
+        // Only if answers wait: the shard whose mark this moves, what the
+        // mark is, and how far the standby has to get before the wait is
+        // over or, alone, before it has shown that it keeps up.
+        engine::Shard* commit = nullptr;
+        std::uint64_t mark = 0;
+        std::uint64_t goal = 0;
     };
 
     static constexpr std::size_t kTxBytes = std::size_t{1} << 17;
@@ -120,6 +161,12 @@ private:
     template <typename T>
     void queue(const T& message) noexcept;
     void drop() noexcept;
+    // Move the shards' standby marks. Returns how many moved.
+    std::size_t commit() noexcept;
+    [[nodiscard]] std::uint64_t acknowledged(const Shard& shard) const noexcept;
+    // Alone, with a standby attached: whether it is now keeping up well
+    // enough to be waited for again.
+    [[nodiscard]] bool keeping_up(std::uint64_t time) noexcept;
     [[nodiscard]] Shard* find(std::uint16_t shard) noexcept;
 
     std::array<Shard, core::kMaxShards> shards_{};
@@ -136,6 +183,12 @@ private:
     std::uint64_t heartbeat_ns_ = 0;
     std::uint64_t timeout_ns_ = 0;
     std::uint64_t (*clock_)() noexcept = nullptr;
+    WaitFor wait_for_ = WaitFor::Nothing;
+    std::uint64_t patience_ns_ = 0;
+    std::atomic<std::uint64_t> waiting_since_{0};
+    std::atomic<bool> alone_{false};
+    bool probing_ = false;
+    std::uint64_t probe_ns_ = 0;
     std::array<std::byte, 256> rx_{};
     std::size_t rx_length_ = 0;
     std::array<std::byte, kTxBytes> tx_{};

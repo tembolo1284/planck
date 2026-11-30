@@ -57,6 +57,15 @@ constexpr char kUsage[] =
     "  --retransmit ADDRESS:PORT  feed retransmit requests    (0.0.0.0:30000)\n"
     "  --replicate ADDRESS:PORT   let a standby (planck-standby) connect here and be\n"
     "                             sent the journal as it is written. Needs --journal.\n"
+    "  --wait-for-standby received|disk\n"
+    "                             tell nobody what a command did until the standby\n"
+    "                             has it: in its file, or forced to its disk as\n"
+    "                             well. Needs --replicate. Without a standby that\n"
+    "                             keeps up, nobody is told anything.\n"
+    "  --standby-patience MS      with --wait-for-standby: after commands have waited\n"
+    "                             this long for the standby, go on without it until\n"
+    "                             it has caught up. 0: never, and then\n"
+    "                             --stall-limit stops the venue instead      (0)\n"
     "  --stall-limit MS           stop the venue if a shard cannot hand over its\n"
     "                             output, or the journal's disk does not answer,\n"
     "                             for this long. 0: wait for ever       (10000)\n"
@@ -135,6 +144,8 @@ struct Options {
     std::uint32_t heartbeat_ms = 1000;
     std::uint32_t idle_timeout_ms = 5000;
     std::uint32_t stall_limit_ms = 10'000;
+    planck::replication::WaitFor wait_for_standby = planck::replication::WaitFor::Nothing;
+    std::uint32_t standby_patience_ms = 0;
     std::uint32_t retain_reports = 1024;
     std::uint32_t retain_sessions = 256;
     // Empty means anyone may log in.
@@ -148,6 +159,12 @@ struct Options {
     [[nodiscard]] bool restricted() const noexcept { return !clients.empty(); }
     [[nodiscard]] bool recovering() const noexcept { return recovery.port != 0; }
     [[nodiscard]] bool replicating() const noexcept { return replicate.port != 0; }
+    [[nodiscard]] bool waiting_for_standby() const noexcept {
+        return wait_for_standby != planck::replication::WaitFor::Nothing;
+    }
+    // Reports and market data are held back until something says they
+    // may go: the disk, the standby, or both.
+    [[nodiscard]] bool holding() const noexcept { return durable || waiting_for_standby(); }
 };
 
 // A counter one thread writes and another reads. The components keep plain
@@ -323,6 +340,7 @@ struct ReplicationRuntime {
     std::thread thread;
     net::Endpoint endpoint{};
     Counter following, connections, refused, records, bytes, timeouts, protocol_errors, turned_away;
+    Counter went_alone, rejoined;
 
     void publish_stats() noexcept {
         const planck::replication::SenderStats& s = sender.stats();
@@ -338,6 +356,8 @@ struct ReplicationRuntime {
         timeouts.set(s.timeouts);
         protocol_errors.set(s.protocol_errors);
         turned_away.set(told_no);
+        went_alone.set(s.went_alone);
+        rejoined.set(s.rejoined);
     }
 };
 
@@ -477,6 +497,9 @@ void shard_main(Venue& venue, const Options& options, std::size_t index,
         fail(runtime.life, status);
         return;
     }
+    if (options.waiting_for_standby()) {
+        runtime.shard.set_commit_rule(options.durable, true);
+    }
     venue.fingerprints[index] = journal::fingerprint(config);
     runtime.life.state.store(State::Running);
 
@@ -522,7 +545,7 @@ void gateway_main(Venue& venue, const Options& options) noexcept {
     config.credentials = options.restricted() ? &venue.credentials : nullptr;
     config.heartbeat_interval_ms = options.heartbeat_ms;
     config.idle_timeout_ms = options.idle_timeout_ms;
-    config.hold_until_durable = options.durable;
+    config.hold_until_durable = options.holding();
     config.retain_reports = options.retain_reports;
     config.retain_sessions = options.retain_sessions;
     // Every shard has finished with its journal by now. An order id is used
@@ -579,7 +602,7 @@ void publisher_main(Venue& venue, const Options& options) noexcept {
     if (options.recovering()) {
         config.tee = std::span<feed::Tee* const>{venue.tees.data(), options.shards};
     }
-    config.hold_until_durable = options.durable;
+    config.hold_until_durable = options.holding();
     config.pin = options.pin;
     config.cpu = options.cpus[options.shards + 1];
     Status status = runtime.publisher.init(config);
@@ -657,6 +680,15 @@ void replication_main(Venue& venue, const Options& options) noexcept {
     config.directory = options.journal;
     config.shards = std::span<const core::ShardId>{ids.data(), options.shards};
     config.recorder = &venue.journal.recorder;
+    std::array<engine::Shard*, core::kMaxShards> shards{};
+    if (options.waiting_for_standby()) {
+        for (std::uint32_t i = 0; i < options.shards; ++i) {
+            shards[i] = &venue.shards[i].shard;
+        }
+        config.wait_for = options.wait_for_standby;
+        config.commit = std::span<engine::Shard* const>{shards.data(), options.shards};
+        config.patience = core::Nanos{std::uint64_t{options.standby_patience_ms} * 1'000'000};
+    }
     Status status = runtime.sender.init(config);
     if (ok(status)) {
         status = runtime.sender.local_endpoint(runtime.endpoint);
@@ -788,7 +820,8 @@ void print_stats(const Venue& venue, std::uint32_t shards) noexcept {
         }
         std::printf("stats replication following=%llu connections=%llu refused=%llu "
                     "turned_away=%llu records=%llu bytes=%llu behind=%llu unsynced=%llu "
-                    "timeouts=%llu protocol_errors=%llu\n",
+                    "timeouts=%llu protocol_errors=%llu alone=%d went_alone=%llu "
+                    "rejoined=%llu\n",
                     static_cast<unsigned long long>(x.following.get()),
                     static_cast<unsigned long long>(x.connections.get()),
                     static_cast<unsigned long long>(x.refused.get()),
@@ -798,7 +831,10 @@ void print_stats(const Venue& venue, std::uint32_t shards) noexcept {
                     static_cast<unsigned long long>(behind),
                     static_cast<unsigned long long>(unsynced),
                     static_cast<unsigned long long>(x.timeouts.get()),
-                    static_cast<unsigned long long>(x.protocol_errors.get()));
+                    static_cast<unsigned long long>(x.protocol_errors.get()),
+                    x.sender.alone() ? 1 : 0,
+                    static_cast<unsigned long long>(x.went_alone.get()),
+                    static_cast<unsigned long long>(x.rejoined.get()));
     }
     if (g.latency_count.get() != 0) {
         std::printf("stats latency reports=%llu p50_ns=%llu p99_ns=%llu p999_ns=%llu max_ns=%llu\n",
@@ -836,7 +872,19 @@ void print_stats(const Venue& venue, std::uint32_t shards) noexcept {
     std::string_view idle;
     std::string_view cpus;
     std::string_view on_failure = "stop";
-    if (!args.text("--on-journal-failure", on_failure)) {
+    std::string_view wait_for;
+    if (!args.text("--on-journal-failure", on_failure) ||
+        !args.text("--wait-for-standby", wait_for) ||
+        !args.number<std::uint32_t>("--standby-patience", options.standby_patience_ms, 0,
+                                    3'600'000)) {
+        return false;
+    }
+    if (wait_for == "received") {
+        options.wait_for_standby = planck::replication::WaitFor::Received;
+    } else if (wait_for == "disk") {
+        options.wait_for_standby = planck::replication::WaitFor::Disk;
+    } else if (!wait_for.empty()) {
+        std::fprintf(stderr, "planckd: --wait-for-standby is received or disk\n");
         return false;
     }
     if (on_failure != "stop" && on_failure != "continue") {
@@ -872,6 +920,26 @@ void print_stats(const Venue& venue, std::uint32_t shards) noexcept {
     }
     if (options.durable && !options.journaling()) {
         std::fprintf(stderr, "planckd: --durable needs --journal: there is no disk to wait for\n");
+        return false;
+    }
+    if (options.waiting_for_standby() && !options.replicating()) {
+        std::fprintf(stderr, "planckd: --wait-for-standby needs --replicate: there is no "
+                             "standby to wait for\n");
+        return false;
+    }
+    if (options.standby_patience_ms != 0 && !options.waiting_for_standby()) {
+        std::fprintf(stderr, "planckd: --standby-patience needs --wait-for-standby\n");
+        return false;
+    }
+    if (options.waiting_for_standby() && !options.stop_on_journal_failure) {
+        std::fprintf(stderr, "planckd: --wait-for-standby with --on-journal-failure continue "
+                             "would leave a venue that answers nobody: choose one\n");
+        return false;
+    }
+    if (options.standby_patience_ms != 0 && options.stall_limit_ms != 0 &&
+        options.standby_patience_ms >= options.stall_limit_ms) {
+        std::fprintf(stderr, "planckd: --standby-patience must be shorter than --stall-limit, "
+                             "or the venue stops before it can go on alone\n");
         return false;
     }
     if (options.durable && !options.stop_on_journal_failure) {
@@ -1168,6 +1236,22 @@ void print_banner(const Venue& venue, const Options& options) noexcept {
     if (options.replicating()) {
         std::printf("replication: a standby may follow on %s\n",
                     apps::format_endpoint(venue.replication.endpoint).c_str());
+        if (!options.waiting_for_standby()) {
+            std::printf("standby: not waited for. A command is answered before the standby "
+                        "has it (--wait-for-standby)\n");
+        } else {
+            std::printf("standby: nobody is told what a command did until the standby has %s\n",
+                        (options.wait_for_standby == planck::replication::WaitFor::Disk)
+                            ? "it on its disk"
+                            : "received it");
+            if (options.standby_patience_ms != 0) {
+                std::printf("standby: after %u ms without it the venue goes on alone\n",
+                            options.standby_patience_ms);
+            } else {
+                std::printf("standby: without it the venue answers nobody "
+                            "(--standby-patience)\n");
+            }
+        }
     } else if (options.journaling()) {
         std::printf("replication: none. This is the only copy of the journal (--replicate)\n");
     }
@@ -1284,6 +1368,8 @@ struct Handover {
 struct StallWatch {
     std::array<bool, core::kMaxShards> shard_warned{};
     bool disk_warned = false;
+    bool standby_warned = false;
+    bool alone = false;
 };
 
 // Look for a shard that cannot hand over its output, and for a sync the
@@ -1330,6 +1416,35 @@ struct StallWatch {
                          ms(since));
             stop = true;
         }
+    }
+    if (options.waiting_for_standby()) {
+        const planck::replication::Sender& sender = venue.replication.sender;
+        const char* const state = sender.following() ? "is attached and behind" : "is not attached";
+        const std::uint64_t since = sender.waiting_since();
+        const apps::Stuck verdict = apps::stuck(since, now, limit, watch.standby_warned);
+        if (verdict == apps::Stuck::Warn) {
+            std::fprintf(stderr, "planckd: WARNING: commands have waited %llu ms for the standby, "
+                                 "which %s. Nobody has been told what they did. At %u ms the "
+                                 "venue stops.\n",
+                         ms(since), state, options.stall_limit_ms);
+        } else if (verdict == apps::Stuck::Stop) {
+            std::fprintf(stderr, "planckd: THE STANDBY IS HOLDING THE VENUE UP. Commands have "
+                                 "waited %llu ms for it, and it %s. The venue is stopping.\n",
+                         ms(since), state);
+            stop = true;
+        }
+        // Going on alone, and waiting again, are both worth a line.
+        const bool alone = sender.alone();
+        if (alone && !watch.alone) {
+            std::fprintf(stderr, "planckd: WARNING: GOING ON WITHOUT THE STANDBY, which %s. "
+                                 "From here people are told things the standby may not have, "
+                                 "until it has caught up.\n",
+                         state);
+        } else if (!alone && watch.alone) {
+            std::fprintf(stderr, "planckd: the standby has caught up. Answers wait for it "
+                                 "again.\n");
+        }
+        watch.alone = alone;
     }
     return stop;
 }

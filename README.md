@@ -22,7 +22,7 @@ on real hardware yet, and several product decisions are still open. Read
 | Compilers | GCC 13 or later, Clang 18 or later |
 | Platform | Linux on x86-64. AArch64 paths exist and are untested. |
 | Build | CMake 3.25 or later with Ninja, driven by `./build.sh` |
-| Tests | 492, in ten build configurations |
+| Tests | 509, in ten build configurations |
 | Size | about 7,700 lines of library, 7,900 of tests |
 
 ## Quick start
@@ -142,6 +142,10 @@ What the venue does today:
 - **Keeps a copy on another machine.** `planck-standby` follows a venue
   and holds its journal, byte for byte. A venue started on that copy is
   the first one as of its last record (S-43).
+- **Can wait for that copy before it answers.** With
+  `--wait-for-standby` nobody is told what a command did until the
+  standby has it, so a venue that dies has told its clients nothing the
+  standby does not know (S-44).
 - **Says what is stuck.** If a thread or the disk stops taking a shard's
   output, the venue names it and stops, where it used to hang (S-42).
 - **Publishes market data** over UDP with gap recovery by retransmission.
@@ -156,9 +160,10 @@ read first, is [weaknesses.md](docs/weaknesses.md):
   of what clients were told. `planckd --durable` tells nobody anything
   until it is on disk, at the cost of one sync on every answer (S-36,
   W-70). What that costs on a real disk is not measured yet.
-- **A standby is not yet a failover.** Replication is asynchronous,
-  taking over is by hand and by replay, and nothing stops an old primary
-  from coming back (W-124, W-125, W-126). Steps R2 to R4.
+- **A standby is not yet a failover.** Taking over is by hand and by
+  replay, and nothing stops an old primary from coming back (W-125,
+  W-126). Steps R3 and R4. Answers wait for the standby only if asked
+  to, and what that costs between two machines is not measured (W-135).
 - **The retransmit port answers addresses nobody has proved.** It is
   rationed, so it is a small reflector and not an unlimited one (W-116).
 - **Only the last 1024 reports are held for a client,** in memory, and

@@ -1637,6 +1637,37 @@ TEST_F(GatewayTest, WithHoldingNoAnswerLeavesBeforeItsCommandIsOnDisk) {
     EXPECT_EQ(alice->next_report(), 4U);
 }
 
+TEST_F(GatewayTest, WithAStandbyToWaitForNoAnswerLeavesBeforeBothHaveItsCommand) {
+    journal_ring_ = 1U << 10;
+    GatewayConfig config;
+    config.hold_until_durable = true;
+    start(config);
+    engine::Shard& shard = *shards_[0];
+    shard.set_commit_rule(true, true);
+    const auto alice = client();
+    alice->login(1);
+
+    alice->send(limit(3, core::Side::Buy, 950, 1, 1));
+    EXPECT_TRUE(alice->quiet());
+    const std::uint64_t first = shard.sequence();
+    ASSERT_GT(first, 0U);
+    // On this venue's disk, and not with the standby.
+    shard.note_durable(first);
+    EXPECT_TRUE(alice->quiet()) << "answered before the standby had it";
+    shard.note_replicated(first);
+    EXPECT_EQ(alice->expect<wire::OrderAccepted>().client_order_id, 1U);
+
+    // With the standby, and not on this venue's disk.
+    alice->send(limit(3, core::Side::Buy, 950, 1, 2));
+    EXPECT_TRUE(alice->quiet());
+    const std::uint64_t second = shard.sequence();
+    ASSERT_EQ(second, first + 1);
+    shard.note_replicated(second);
+    EXPECT_TRUE(alice->quiet()) << "answered before the disk had it";
+    shard.note_durable(second);
+    EXPECT_EQ(alice->expect<wire::OrderAccepted>().client_order_id, 2U);
+}
+
 TEST_F(GatewayTest, WithoutHoldingAnAnswerDoesNotWaitForTheDisk) {
     journal_ring_ = 1U << 10;
     start({});

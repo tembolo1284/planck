@@ -225,6 +225,33 @@ stall of the disk is now a stall of every answer waiting on it. The same
 warning applies as above: a shared virtual machine, a virtual disk. The
 figure that decides D-12 is the one from the real disk.
 
+### What `--wait-for-standby` costs, development sandbox, 2026-11-30
+
+The same load again, with `planck-standby` on the same host over
+loopback. Two runs of each. Microseconds, from send to answer:
+
+| Venue | Standby | p50 | p90 |
+|-------|---------|----:|----:|
+| `--journal DIR` | none | 224, 224 | 349, 356 |
+| `--journal DIR --durable` | none | 556, 627 | 1,653, 1,111 |
+| `--wait-for-standby received` | `--journal-sync 10` | 513, 499 | 826, 969 |
+| `--wait-for-standby disk` | `--journal-sync 0` | 855, 869 | 1,995, 32,825 |
+| `--wait-for-standby received --durable` | `--journal-sync 10` | 812, 769 | 2,621, 2,792 |
+
+What this shows and does not show:
+
+- **It works, and `received` is the cheap one,** as expected: about
+  0.3 ms at the median here, against 0.35 to 0.4 ms for this venue's own
+  disk and 0.65 ms for the standby's disk.
+- **The 0.3 ms is not the link.** A round trip on loopback is tens of
+  microseconds. Nothing was pinned, so every thread sleeps when idle, and
+  the replication thread and the standby each add a sleep to the path.
+  The replication thread never spins and has no CPU of its own (W-136).
+- **The tails mean nothing.** p99 ranged from 4 ms to 138 ms between two
+  runs of the same thing, both ends sharing two CPUs and one virtual
+  disk. They are left out.
+- The figure that decides anything is from two machines (W-135).
+
 ### Real hardware
 
 Not measured yet. See W-50. For durability, run the two commands above on

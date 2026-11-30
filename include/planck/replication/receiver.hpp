@@ -99,14 +99,18 @@ public:
 private:
     enum class Link : std::uint8_t { Down, Connecting, Greeted, Placed, Streaming };
 
+    // No count of records is this large: what has been acknowledged
+    // before anything has.
+    static constexpr std::uint64_t kNothingSaid = ~std::uint64_t{0};
+
     struct Shard {
         int fd = -1;
         journal::FileHeader header{};
         std::uint64_t written = 0;
         std::uint64_t synced = 0;
         // What the primary was last told.
-        std::uint64_t acked_written = 0;
-        std::uint64_t acked_synced = 0;
+        std::uint64_t acked_written = kNothingSaid;
+        std::uint64_t acked_synced = kNothingSaid;
         std::uint32_t last_checksum = 0;
     };
 

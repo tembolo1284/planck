@@ -76,6 +76,16 @@ Status Sender::init(const SenderConfig& config) noexcept {
         config.timeout.raw() <= config.heartbeat.raw()) {
         return Status::InvalidArgument;
     }
+    if (config.wait_for != WaitFor::Nothing) {
+        if (config.commit.size() != config.shards.size()) {
+            return Status::InvalidArgument;
+        }
+        for (const engine::Shard* const shard : config.commit) {
+            if (shard == nullptr || !shard->commit_needs_standby()) {
+                return Status::InvalidArgument;
+            }
+        }
+    }
     for (std::size_t i = 0; i < config.shards.size(); ++i) {
         journal::Path path;
         if (const Status status = journal::shard_path(config.directory, config.shards[i], path);
@@ -103,6 +113,19 @@ Status Sender::init(const SenderConfig& config) noexcept {
         return status;
     }
     recorder_ = config.recorder;
+    wait_for_ = config.wait_for;
+    patience_ns_ = config.patience.raw();
+    if (wait_for_ != WaitFor::Nothing) {
+        // What the journals hold now is what the venue was rebuilt from.
+        // Nobody is waiting to hear about any of it.
+        for (std::size_t i = 0; i < config.shards.size(); ++i) {
+            Shard& shard = shards_[i];
+            shard.commit = config.commit[i];
+            shard.mark = recorder_->written(i);
+            shard.goal = shard.mark;
+            shard.commit->note_replicated(shard.mark);
+        }
+    }
     heartbeat_ns_ = config.heartbeat.raw();
     timeout_ns_ = config.timeout.raw();
     clock_ = config.clock;
@@ -117,10 +140,9 @@ std::uint64_t Sender::now() const noexcept {
 std::size_t Sender::poll() noexcept {
     PLANCK_EXPECT(initialised());
     std::size_t work = accept();
-    if (state_ == State::None) {
-        return work;
+    if (state_ != State::None) {
+        work += read();
     }
-    work += read();
     if (state_ != State::None) {
         work += pump();
     }
@@ -129,7 +151,100 @@ std::size_t Sender::poll() noexcept {
         drop();
         ++work;
     }
-    return work;
+    // With or without a standby: with none, this is what notices.
+    return work + commit();
+}
+
+std::uint64_t Sender::acknowledged(const Shard& shard) const noexcept {
+    return ((wait_for_ == WaitFor::Disk) ? shard.acked_synced : shard.acked_written)
+        .load(std::memory_order_relaxed);
+}
+
+bool Sender::keeping_up(std::uint64_t time) noexcept {
+    if (!probing_) {
+        probing_ = true;
+    } else {
+        for (std::size_t i = 0; i < shard_count_; ++i) {
+            if (acknowledged(shards_[i]) < shards_[i].goal) {
+                return false;
+            }
+        }
+        // It has all that was written when the question was put. If that
+        // took no longer than the venue is prepared to wait, waiting for
+        // it again will not hold anybody up.
+        if ((time - probe_ns_) <= patience_ns_) {
+            probing_ = false;
+            return true;
+        }
+    }
+    // Put the question, or put it again: everything written as of now.
+    for (std::size_t i = 0; i < shard_count_; ++i) {
+        shards_[i].goal = recorder_->written(i);
+    }
+    probe_ns_ = time;
+    return false;
+}
+
+std::size_t Sender::commit() noexcept {
+    if (wait_for_ == WaitFor::Nothing) {
+        return 0;
+    }
+    const bool attached = state_ == State::Streaming;
+    const std::uint64_t time = now();
+    bool alone = alone_.load(std::memory_order_relaxed);
+    if (alone && !attached) {
+        probing_ = false;
+    } else if (alone && keeping_up(time)) {
+        alone = false;
+        alone_.store(false, std::memory_order_release);
+        ++stats_.rejoined;
+    }
+    std::size_t moved = 0;
+    bool reached = true;
+    for (std::size_t i = 0; i < shard_count_; ++i) {
+        Shard& shard = shards_[i];
+        std::uint64_t mark = shard.mark;
+        if (alone) {
+            // Nobody waits for the standby: whatever is written may be told.
+            mark = recorder_->written(i);
+        } else if (attached) {
+            // A standby that came back with less than the last one had
+            // does not take the mark back.
+            mark = std::max(mark, acknowledged(shard));
+        }
+        if (mark != shard.mark) {
+            shard.mark = mark;
+            shard.commit->note_replicated(mark);
+            ++moved;
+        }
+        reached = reached && (shard.mark >= shard.goal);
+    }
+    if (alone) {
+        waiting_since_.store(0, std::memory_order_release);
+        return moved;
+    }
+    if (reached) {
+        // Everything that was written when this wait began is with the
+        // standby. The next wait is for whatever has been written since.
+        bool owed = false;
+        for (std::size_t i = 0; i < shard_count_; ++i) {
+            shards_[i].goal = recorder_->written(i);
+            owed = owed || (shards_[i].goal > shards_[i].mark);
+        }
+        // Zero means not waiting, so a clock that reads zero is nudged.
+        const std::uint64_t since = (time != 0) ? time : 1;
+        waiting_since_.store(owed ? since : 0, std::memory_order_release);
+        return moved;
+    }
+    const std::uint64_t since = waiting_since_.load(std::memory_order_relaxed);
+    if (patience_ns_ != 0 && (time - since) > patience_ns_) {
+        alone_.store(true, std::memory_order_release);
+        probing_ = false;
+        waiting_since_.store(0, std::memory_order_release);
+        ++stats_.went_alone;
+        ++moved;
+    }
+    return moved;
 }
 
 std::size_t Sender::accept() noexcept {

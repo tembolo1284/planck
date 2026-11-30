@@ -149,8 +149,8 @@ void Publisher::run(const std::atomic<bool>& stop) noexcept {
 
 std::size_t Publisher::publish(Stream& stream) noexcept {
     PLANCK_EXPECT(packet_.count == 0);
-    // Read once: what was durable when this pass began.
-    const std::uint64_t durable = hold_until_durable_ ? stream.shard->durable() : 0;
+    // Read once: what was committed when this pass began.
+    const std::uint64_t durable = hold_until_durable_ ? stream.shard->committed() : 0;
     const std::size_t taken = stream.shard->market().drain_while(
         kMaxEventsPerPoll,
         [this, durable](const engine::MarketEvent& event) noexcept {

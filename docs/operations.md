@@ -32,7 +32,9 @@ planckd [options]
 | `--durable` | off | Tell nobody what a command did until it is on disk: no report to a client, nothing on the feed. Needs `--journal`, and makes `--journal-sync` default to 0. Every answer then waits for one sync. |
 | `--on-journal-failure stop\|continue` | stop | What a venue does when it can no longer write its journal. `stop` shuts it down. `continue` carries on unrecorded. Not allowed with `--durable`. |
 | `--replicate ADDRESS:PORT` | none | Let a standby (`planck-standby`) connect here and be sent the journal as it is written. Needs `--journal`. See "A standby". |
-| `--stall-limit MS` | 10000 | Stop the venue if a shard has handed nothing over, or the journal's disk has not answered a sync, for this long. It warns at half of it. 0 waits for ever. See "When something is stuck". |
+| `--wait-for-standby received\|disk` | off | Tell nobody what a command did until the standby has it: `received`, in its file, or `disk`, forced to its disk as well. Needs `--replicate`. With no standby keeping up, nobody is told anything. See "Answers that wait for the standby". |
+| `--standby-patience MS` | 0 | With `--wait-for-standby`: after commands have waited this long for the standby, go on without it until it has caught up. 0 never does, and `--stall-limit` then stops the venue. Must be shorter than `--stall-limit`. |
+| `--stall-limit MS` | 10000 | Stop the venue if a shard has handed nothing over, or the journal's disk has not answered a sync, or with `--wait-for-standby` commands have waited for the standby, for this long. It warns at half of it. 0 waits for ever. See "When something is stuck". |
 | `--cpus LIST` | none | Pin threads, for example `2-5` or `2,4,6,8` |
 | `--idle spin\|yield\|sleep` | spin with `--cpus`, else sleep | What an idle thread does |
 | `--huge off\|try\|require` | try | 2 MiB pages |
@@ -56,6 +58,7 @@ clients: the last 1024 reports of each are held for it to ask for again, for the
 retransmit requests on 0.0.0.0:30000
 feed recovery on 0.0.0.0:30100
 replication: a standby may follow on 0.0.0.0:30200
+standby: not waited for. A command is answered before the standby has it (--wait-for-standby)
 journal in /var/planck, synced within 10 ms
 durable: no. A command is answered before it is on disk (--durable)
 if the journal fails the venue stops
@@ -222,7 +225,8 @@ stats gateway sessions connections logins messages rejected busy reports
 stats feed    messages datagrams heartbeats send_failures retransmit_requests
               retransmitted refused limited
 stats replication following connections refused turned_away records bytes
-              behind unsynced timeouts protocol_errors
+              behind unsynced timeouts protocol_errors alone went_alone
+              rejoined
 stats recovery open connections refused snapshots made replays replayed
               rejected protocol_errors timeouts overruns bytes messages
               streams_lost tee_dropped
@@ -262,7 +266,8 @@ What to watch:
 | `recovery overruns` | Replays cut short because the feed overwrote what was still owed. The subscriber must ask again, for a snapshot. |
 | `recovery snapshots`, `made` | Snapshot requests, and how many times the books were really walked. The difference is requests that shared one. |
 | `replication following` | 1 while a standby is attached and being sent records. 0 means there is one copy of the journal. |
-| `replication behind` | Records written here that the standby has not yet said it has. This is what a primary that died now would lose (W-124). A few, briefly, is the link at work. A number that grows is a standby that cannot keep up. `unsynced` is the same for what the standby has on its own disk. |
+| `replication alone` | With `--wait-for-standby` and `--standby-patience`: 1 while the venue has given up waiting for its standby and is telling people things the standby may not hold (W-133). `went_alone` and `rejoined` count the times it gave up and the times it began to wait again. Anything but 0, 0, 0 wants looking at. |
+| `replication behind` | Records written here that the standby has not yet said it has. Without `--wait-for-standby`, or while `alone=1`, this is what a primary that died now would lose. With it, these are commands nobody has been told about yet. A few, briefly, is the link at work. A number that grows is a standby that cannot keep up. `unsynced` is the same for what the standby has on its own disk. |
 | `replication turned_away` | Standbys told they cannot follow: their journal is not this one. Each needs a person to look at it. See "A standby". |
 | `replication refused` | Connections closed because a standby was already attached (W-127). |
 | `journal failed` | **The journal has stopped. See below.** |
@@ -314,6 +319,10 @@ trading until the venue stops, and clients of the stuck one are answered
 Then restart it. With `--journal` the venue comes back as the journal has
 it. A command a shard was in the middle of when it was told to give up
 was never recorded and never reported, so it did not happen.
+
+With `--wait-for-standby` there is a third wait: commands the standby
+does not have yet. It is watched in the same way and the lines name the
+standby. See "Answers that wait for the standby".
 
 `--stall-limit 0` turns this off, and the venue waits for as long as it
 takes. That is the old behaviour and suits a test that stops the venue in
@@ -372,8 +381,75 @@ everything that rested cancelled, since nobody is connected yet.
 
 **What is lost** is whatever the primary did after the last record the
 standby had: `behind` in the primary's last `stats replication` line.
-Clients were told those things happened. On the new venue they did not.
-Replication is asynchronous (W-124).
+Without `--wait-for-standby` clients were told those things happened, and
+on the new venue they did not. With it they were told nothing of them,
+unless the venue was alone at the time (`alone=1`).
+
+### Answers that wait for the standby
+
+By default the primary answers a client without waiting for the standby.
+To have it wait (S-44):
+
+```
+planckd --journal /var/planck --replicate 10.0.0.1:30200 --wait-for-standby received ...
+planck-standby --primary 10.0.0.1:30200 --journal /var/planck-standby --journal-sync 0
+```
+
+| Value | Nobody is told until | Survives | Costs each answer |
+|-------|----------------------|----------|-------------------|
+| `received` | the standby has written the command to its file | the loss of the primary | a round trip on the link |
+| `disk` | the standby has forced it to its disk | that, and both machines losing power together | a round trip and the standby's sync. Start the standby with `--journal-sync 0`, or every answer waits for its next sync (W-134). |
+
+`--durable` is separate and may be added to either: then the command is
+on this venue's disk as well before anyone hears of it.
+
+The venue says which at startup:
+
+```
+standby: nobody is told what a command did until the standby has received it
+standby: without it the venue answers nobody (--standby-patience)
+```
+
+**With no standby the venue answers nobody.** Orders are matched and
+recorded, and the reports wait. That holds from the first order of a
+venue started before its standby, and whenever the standby is away or
+too slow. At half of `--stall-limit` the venue warns, and at the limit it
+stops with exit status 1:
+
+```
+planckd: WARNING: commands have waited 5008 ms for the standby, which is not attached. Nobody has been told what they did. At 10000 ms the venue stops.
+planckd: THE STANDBY IS HOLDING THE VENUE UP. Commands have waited 10002 ms for it, and it is not attached. The venue is stopping.
+```
+
+Bring the standby back before the limit and nothing is lost and nobody is
+disconnected: the answers go out as it catches up. `is attached and
+behind` in those lines means the link is up and the standby is not
+keeping up. Look at its disk.
+
+**To go on without a standby instead,** give the venue a patience:
+
+```
+planckd ... --wait-for-standby received --standby-patience 1000
+```
+
+After commands have waited that long it stops waiting and says so:
+
+```
+planckd: WARNING: GOING ON WITHOUT THE STANDBY, which is not attached. From here people are told things the standby may not have, until it has caught up.
+```
+
+From then until the standby is back, the venue is as exposed as one with
+no `--wait-for-standby` at all, and only this line and `alone=1` say so
+(W-133). When a standby has attached and shown that it keeps up, the
+venue waits for it again:
+
+```
+planckd: the standby has caught up. Answers wait for it again.
+```
+
+Which of the two to run is the choice between a venue that may stop and
+a venue that may lose what it said (D-22). What either costs between two
+real machines has not been measured (W-135).
 
 ### A standby that will not follow
 

@@ -240,6 +240,31 @@ TEST_F(FeedTest, EveryEventGoesOutNumberedFromOne) {
     EXPECT_EQ(publisher_->stats().messages, 5U);
 }
 
+TEST_F(FeedTest, WithAStandbyToWaitForNothingIsPublishedBeforeTheStandbyHasItsCommand) {
+    journal_ring_ = 1U << 10;
+    PublisherConfig config;
+    config.hold_until_durable = true;
+    start(config);
+    // The standby alone decides: this venue's disk is not waited for.
+    shard_->set_commit_rule(false, true);
+
+    publish_adds(3);
+    shard_->note_durable(shard_->sequence());
+    while (publisher_->poll() != 0) {
+    }
+    EXPECT_EQ(publisher_->stats().messages, 0U) << "published before the standby had it";
+
+    shard_->note_replicated(shard_->sequence() - 1);
+    while (publisher_->poll() != 0) {
+    }
+    EXPECT_EQ(publisher_->stats().messages, 2U);
+
+    shard_->note_replicated(shard_->sequence());
+    while (publisher_->poll() != 0) {
+    }
+    EXPECT_EQ(publisher_->stats().messages, 3U);
+}
+
 TEST_F(FeedTest, WithHoldingNothingIsPublishedBeforeItsCommandIsOnDisk) {
     journal_ring_ = 1U << 10;
     PublisherConfig config;
