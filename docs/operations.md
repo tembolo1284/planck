@@ -31,6 +31,7 @@ planckd [options]
 | `--journal-sync MS` | 10, or 0 with `--durable` | Longest a command may wait to reach the disk. 0 syncs after every write. |
 | `--durable` | off | Tell nobody what a command did until it is on disk: no report to a client, nothing on the feed. Needs `--journal`, and makes `--journal-sync` default to 0. Every answer then waits for one sync. |
 | `--on-journal-failure stop\|continue` | stop | What a venue does when it can no longer write its journal. `stop` shuts it down. `continue` carries on unrecorded. Not allowed with `--durable`. |
+| `--replicate ADDRESS:PORT` | none | Let a standby (`planck-standby`) connect here and be sent the journal as it is written. Needs `--journal`. See "A standby". |
 | `--stall-limit MS` | 10000 | Stop the venue if a shard has handed nothing over, or the journal's disk has not answered a sync, for this long. It warns at half of it. 0 waits for ever. See "When something is stuck". |
 | `--cpus LIST` | none | Pin threads, for example `2-5` or `2,4,6,8` |
 | `--idle spin\|yield\|sleep` | spin with `--cpus`, else sleep | What an idle thread does |
@@ -54,6 +55,7 @@ clients: one heard nothing from for 5000 ms is disconnected
 clients: the last 1024 reports of each are held for it to ask for again, for the first 256 clients (epoch 1795800218734426517)
 retransmit requests on 0.0.0.0:30000
 feed recovery on 0.0.0.0:30100
+replication: a standby may follow on 0.0.0.0:30200
 journal in /var/planck, synced within 10 ms
 durable: no. A command is answered before it is on disk (--durable)
 if the journal fails the venue stops
@@ -219,6 +221,8 @@ stats gateway sessions connections logins messages rejected busy reports
               durable_waits
 stats feed    messages datagrams heartbeats send_failures retransmit_requests
               retransmitted refused limited
+stats replication following connections refused turned_away records bytes
+              behind unsynced timeouts protocol_errors
 stats recovery open connections refused snapshots made replays replayed
               rejected protocol_errors timeouts overruns bytes messages
               streams_lost tee_dropped
@@ -257,6 +261,10 @@ What to watch:
 | `recovery timeouts` | Connections dropped for idling 30 seconds, which is normal, or for not reading an answer within 10, which is a subscriber too slow to recover this way. |
 | `recovery overruns` | Replays cut short because the feed overwrote what was still owed. The subscriber must ask again, for a snapshot. |
 | `recovery snapshots`, `made` | Snapshot requests, and how many times the books were really walked. The difference is requests that shared one. |
+| `replication following` | 1 while a standby is attached and being sent records. 0 means there is one copy of the journal. |
+| `replication behind` | Records written here that the standby has not yet said it has. This is what a primary that died now would lose (W-124). A few, briefly, is the link at work. A number that grows is a standby that cannot keep up. `unsynced` is the same for what the standby has on its own disk. |
+| `replication turned_away` | Standbys told they cannot follow: their journal is not this one. Each needs a person to look at it. See "A standby". |
+| `replication refused` | Connections closed because a standby was already attached (W-127). |
 | `journal failed` | **The journal has stopped. See below.** |
 | `journal discarded` | A torn tail was cut off at startup. Normal after a crash. |
 | `durable p50_ns` and the rest | How long records waited to be safe on disk: from the recorder taking a record to the end of the sync that covered it. `records` is how many have been synced. At the default `--journal-sync 10` expect about half the interval at the median and all of it at the top. This is the window a power cut can lose (W-70). |
@@ -310,6 +318,76 @@ was never recorded and never reported, so it did not happen.
 `--stall-limit 0` turns this off, and the venue waits for as long as it
 takes. That is the old behaviour and suits a test that stops the venue in
 a debugger. What the right limit is for a real disk is not known (W-122).
+
+## A standby
+
+A second machine that keeps a copy of the journal, so that a venue can be
+started somewhere else if this one is lost (S-43).
+
+On the primary, add `--replicate` to a venue that has `--journal`:
+
+```
+planckd --journal /var/planck --replicate 10.0.0.1:30200 ...
+```
+
+On the standby:
+
+```
+planck-standby --primary 10.0.0.1:30200 --journal /var/planck-standby
+```
+
+It prints where it starts from, then every `--stats` seconds how far it
+has got, one line a shard:
+
+```
+standby of 10.0.0.1:30200, journal in /var/planck-standby, synced within 10 ms
+following from shard=0 written=0 synced=0
+standby shard=0 written=48211 synced=48211
+```
+
+It may be started before the primary, or after, or stopped and started
+again. It carries on from what it holds. If the primary goes away it says
+`lost the primary. Trying again` and tries four times a second.
+
+**The link must be private.** It is not authenticated or encrypted, and
+the journal is every order of every client (W-128).
+
+### Taking over
+
+When the primary is lost:
+
+1. **Make sure the primary is down.** Nothing in planck stops it from
+   trading beside the venue you are about to start (W-126). Power it off,
+   or cut it from the network, before anything else.
+2. Stop the standby: `kill -TERM`. It syncs, prints `left at` with the
+   last record of each shard, and exits 0.
+3. Start `planckd` on the standby's directory, with the same `--shards`,
+   `--symbols`, `--orders` and price band as the primary. The journal
+   refuses any others.
+4. Point clients and subscribers at the new address.
+
+The new venue replays the journal like any restart: the same books, the
+feed from its first message, each client's reports held again, and then
+everything that rested cancelled, since nobody is connected yet.
+
+**What is lost** is whatever the primary did after the last record the
+standby had: `behind` in the primary's last `stats replication` line.
+Clients were told those things happened. On the new venue they did not.
+Replication is asynchronous (W-124).
+
+### A standby that will not follow
+
+`planck-standby` exits with status 3 and says why. It has changed nothing.
+
+| It says | It means | Do |
+|---------|----------|----|
+| `REFUSED: Ahead` | This copy holds records the primary does not. The primary crashed, lost the end of its journal, and came back without it. This copy is the better one. | If the primary has not traded since: stop it, copy this directory over its journal, start it again. If it has, you have two histories. Decide which stands. |
+| `REFUSED: Diverged` | The same record number holds different things here and there. Two venues ran on one history, or this directory is another venue's. | Find out which. To follow that primary regardless, start the standby on an empty directory and keep this one aside. |
+| `REFUSED: UnknownShard` | The primary's shards are not the ones this copy was made from. | It is another venue, or the primary was started with other options. |
+| `REFUSED: BadVersion` | The two programs are different builds. | Use the same build for both. |
+
+To make a fresh standby, give it an empty directory. It is sent the whole
+journal.
 
 ## Journal and restart
 
@@ -459,6 +537,21 @@ stream, oldest first, and the sequence number to apply the feed from.
 `--replay-from N` prints messages N onward, `--count` of them (1000 if
 not given), as the feed carried them. A request the service refuses
 prints `refused:` and the reason, and the exit status is 1.
+
+### planck-standby
+
+Follows a venue and keeps a copy of its journal. See "A standby".
+
+```
+planck-standby --primary ADDRESS:PORT --journal DIR [--journal-sync MS]
+               [--stats SECONDS]
+```
+
+| Exit | Meaning |
+|-----:|---------|
+| 0 | Stopped by a signal, with everything it had on disk |
+| 3 | Refused: this copy and the primary's journal are not one history |
+| 1 | Could not start |
 
 ### planck-replay
 

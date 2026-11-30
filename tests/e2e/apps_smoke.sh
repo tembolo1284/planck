@@ -417,14 +417,17 @@ expect bad1.log 'needs --journal' "the refusal must say what is missing"
 # A limit on the size of a file stands in for a full disk: with the signal
 # for it ignored, a write past the limit fails as a write to a full disk
 # does. The venue runs with --durable, so the promise under test is the
-# whole point of it: whatever a client was told is in the journal.
+# whole point of it: whatever a client was told is in the journal. It syncs
+# on every record, and on a shared machine with every other test running
+# one of those syncs has been seen to take more than ten seconds, so it is
+# given a minute before it calls its disk stuck (W-122).
 (
     ulimit -f 16
     trap '' XFSZ
     exec "$bin/planckd" --clients "$work/clients" --listen "127.0.0.1:$order_port" \
         --feed "127.0.0.1:$quiet_feed_port" --retransmit "127.0.0.1:$retransmit_port" \
         --shards 2 --symbols 4 --orders 4096 --huge off --journal "$work/journal" --durable \
-        > "$work/venue3.log" 2>&1
+        --stall-limit 60000 > "$work/venue3.log" 2>&1
 ) &
 venue_pid=$!
 wait_for venue3.log '^ready$'

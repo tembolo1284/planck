@@ -58,6 +58,7 @@ Status Recorder::init(const RecorderConfig& config) noexcept {
         shard->note_durable(shard->sequence());
         stream.shard = shard;
         stream.unsynced = false;
+        stream.written.store(stream.writer.next_sequence() - 1, std::memory_order_release);
         stats_.truncated_bytes += stream.writer.truncated_bytes();
     }
 
@@ -111,6 +112,7 @@ std::size_t Recorder::poll() noexcept {
         stats_.bytes += pending;
         ++stats_.writes;
         stream.unsynced = true;
+        stream.written.store(stream.writer.next_sequence() - 1, std::memory_order_release);
         note_taken(stream, started, drained);
     }
 

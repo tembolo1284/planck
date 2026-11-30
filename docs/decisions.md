@@ -26,14 +26,31 @@ these documents brought up to date.
 | 6 | A consumer that has died must not leave the venue hanging, or take the other shards with it | W-21, W-104 | done: S-42. The venue says what is stuck and stops. Carrying on without the consumer is D-21. |
 | any time | Measure on real hardware | W-50 | |
 
-Replicating commands to a standby engine comes after step 4, as a project
-of its own.
+That plan is finished. Replication, which it left for later, has a plan
+of its own below.
 
 "Covers" names each item as it was called when the plan was made. The ones
 that are done no longer appear under "Open" here or in `weaknesses.md`: the
 S and F entries under "State" say what was decided and what changed. Where
 a step left part of an item open, that part has an entry of its own: W-05
 and W-03 still exist in a narrower form.
+
+## Replication plan
+
+Decided on 2026-11-29. A second machine holds the journal, so that a
+venue does not depend on one process, one disk or one host. Two choices
+were made at the start. **Promotion is manual:** an operator, or a script,
+tells the standby to take over. Electing a primary by consensus is a
+bigger build and was left out. **Waiting for the standby is the
+operator's choice:** asynchronous unless a flag says that answers wait
+until the standby has the command.
+
+| Step | What | Covers | State |
+|-----:|------|--------|-------|
+| R1 | A warm standby: the primary ships its journal as it writes it, `planck-standby` keeps a byte for byte copy, and a venue started on that copy is the primary as of its last record | D-12 alternative B, W-121 | done: S-43 |
+| R2 | The operator's choice: nobody is told what a command did until the standby has it | W-124, D-12 | next |
+| R3 | A hot standby: it applies commands as they arrive, so taking over takes moments and no replay | W-125 | |
+| R4 | Fencing: a term number in the journal, so that an old primary that comes back cannot act as a second one | W-126 | |
 
 ## Open
 
@@ -77,7 +94,7 @@ and W-03 still exist in a narrower form.
 ### D-12 Whether a venue is durable by default
 - **Today:** a switch. `planckd --durable` tells nobody what a command did until it is on disk (S-36). Without it the shard answers at once and the recorder writes behind it, forcing the disk every 10 ms.
 - **Alternative:** make `--durable` the default, with a flag to turn it off.
-- **Alternative B, still open:** replicate each command to a second machine before answering, and keep the disk asynchronous. This is what most fast venues do. A project of its own, after step 4.
+- **Alternative B, under way:** replicate each command to a second machine before answering, and keep the disk asynchronous. This is what most fast venues do. The standby exists (S-43). Waiting for it before answering is step R2 of the replication plan.
 - **Leaning:** decide from numbers. If a sync on the production disk costs tens of microseconds, make it the default: nobody should have to ask for a venue that keeps its word. If it costs milliseconds, leave it a switch.
 - **Measured so far:** only in the sandbox, on a virtual disk. A sync takes about 0.1 ms whether it covers one record or 64, and a record is safe 0.17 ms after it is taken at the median with the recorder syncing as fast as the disk allows. Measured end to end there, an order goes from 0.21 ms to 0.49 ms at the median with `--durable` and from 0.41 ms to 2.9 ms at p99. See `benchmarks.md`. These figures decide nothing until they are repeated on the real disk (W-80).
 - **Touches:** W-70, W-80, W-103, W-104.
@@ -177,3 +194,4 @@ and W-03 still exist in a narrower form.
 | S-40 | A receiver with a recovery service never skips a gap. It has a stale state: it starts in it, re-enters it on any gap over 512 messages or any the retransmit port does not fill, delivers nothing from the live stream while in it, and leaves it only when the service has brought it within reach of the live stream. A snapshot reaches the subscriber through its ordinary handler. The UDP retransmit port is kept, for gaps of up to 512 messages, and rationed: 8,192 messages a second to one address and 65,536 in all. | Wrong books that look right are the failure this whole step exists to prevent, so the receiver must rather deliver nothing than deliver a stream with a hole in it. UDP retransmit is kept because a lost datagram or two is the common case and one round trip mends it, where a TCP connection costs several. It is rationed because nothing proves a UDP return address, and a ration for the whole port is the only limit that somebody inventing addresses cannot get round. One handler for snapshot and feed keeps a subscriber's book code to a single path. |
 | S-41 | What a client was told survives a restart by being made again, not by being stored. A replaying shard hands its reports to a keeper, the gateway merges the shards' keepers by time and holds the latest `--retain-reports` for each client, numbered from 1 under the new epoch, ahead of the cancels the restart causes. A client reconciles by order id and match id. | The journal already determines every report, so a second store could only agree with it or be wrong. The original numbers cannot be had without recording how the gateway interleaved the shards, on the hot path, for the sake of a restart. Every report carries an id that says what it is about, so new numbers cost a client a comparison and nothing else. And the first thing a client needs after a crash is the venue's account of its orders, which this is. |
 | S-42 | A venue in which something has stopped moving says what and stops. A shard reports since when it has handed nothing over and which ring it is waiting on. The recorder reports a sync the disk has not answered. `planckd` warns at half of `--stall-limit` (10 seconds unless told otherwise), and at the limit names the shard, the ring and its consumer, tells any shard stuck inside a command to give up, and exits with status 1, by force after five more seconds if a thread cannot be stopped. A wait is counted from the last progress, so slow is not stuck. | Before this a dead consumer meant a venue that answered Busy for ever, or with `--durable` answered nothing, and said nothing, until 2^34 spins later it aborted. An operator needs the name of what failed more than anything else. Stopping is the same choice as for a journal that fails (S-37): a venue that cannot tell its clients, publish, or record what it does should not go on doing it, and a restart rebuilds it from the journal. Carrying on without the consumer would mean dropping messages, which is D-21. |
+| S-43 | A standby is a copy of the journal, made by shipping the journal files. The primary's `replication::Sender` reads the files its recorder writes, never past what the recorder says is whole, and sends the records to one standby over TCP. `planck-standby` checks every record, writes the same bytes at the same place, syncs, and acknowledges. The standby connects to the primary and says how many records it holds and the checksum of the last. If the primary does not hold that same record, or holds fewer, it refuses, and the standby stops and changes nothing. Promotion is to stop the standby and start `planckd` on its directory. | A venue is a deterministic function of its journal, which the replay tests have proved since step 2, so a copy of the journal is a copy of the venue and nothing else needs replicating. Reading the files costs the shards and the recorder nothing but one number, and makes the file the buffer: a standby that is slow or away is simply behind, with no ring to overflow. Identical files can be checked with `cmp`. Refusing a journal that has parted from the primary's, in either direction, is the one rule that keeps a copy from being silently wrong: after a crash the standby may be the better copy, and only a person can say which to keep. |

@@ -51,6 +51,7 @@ structural. Choices that could still go another way are in
 | publisher | 1 | The feed sockets and retransmit history | Numbers market events, packs them into datagrams, answers retransmit requests |
 | recovery | 0 or 1 | A copy of every stream's books, and its recent messages | Applies the feed to the copy, answers snapshot and replay requests over TCP |
 | recorder | 0 or 1 | The journal files | Drains journal rings to disk and syncs |
+| replication | 0 or 1 | A connection to the standby | Reads the journal files and sends what the standby lacks |
 
 | Ring | Element | Size | Producer | Consumer |
 |------|---------|-----:|----------|----------|
@@ -512,6 +513,52 @@ and then the shard stops (W-104).
 (`Shard::journal_failed()`), the mark stops moving, and `planckd` shuts the
 venue down (S-37). The library only reports the failure. What to do about
 it is the program's decision.
+
+### replication (`include/planck/replication/`)
+
+A second machine that holds the journal (S-43). A venue is a function of
+its journal, so a copy of the journal is a copy of the venue.
+
+```
+primary                                           standby
+shard --ring--> recorder --> shard-NN.journal
+                                  |  read, up to what the recorder
+                                  v  says it has written
+                              Sender ----TCP----> Receiver --> shard-NN.journal
+                                     <---acks---
+```
+
+- **`Sender`** runs in the primary, on a thread of its own, with
+  `planckd --replicate`. It takes nothing from the shards and one number a
+  shard from the recorder: `Recorder::written()`, how many records of the
+  file are whole. It reads the file up to there and sends the records as
+  they are. The file is the buffer. A standby that is slow, or away for an
+  hour, is behind, and nothing fills up.
+- **`Receiver`** is the standby, the program `planck-standby`. It checks
+  each record's checksum and number before it writes it, at the same
+  offset as in the primary's file, syncs within `--journal-sync`, and
+  acknowledges how much is written and how much is on its disk.
+- **The files are the same, byte for byte,** headers included: the primary
+  sends its file headers first and the standby begins its files with them.
+  `cmp` is a complete check.
+- **A standby never follows a journal that is not its own.** When it
+  connects it says how many records it holds for each shard and the
+  checksum of the last. The primary looks up that record in its own file.
+  If the standby holds more, the answer is `Ahead`: the primary lost the
+  end of its journal in a crash and the standby is now the better copy.
+  If the record differs, `Diverged`. Either way the standby stops, says
+  so, and changes nothing. Which copy to keep is for a person to decide.
+- **Promotion is a restart.** Stop `planck-standby`, start `planckd` with
+  the primary's options on the standby's directory. It replays, as any
+  restart does: the same books, the same feed from message 1, and each
+  client's reports held again (S-41).
+- The link has its own small protocol, in `replication/link.hpp`. It is
+  not the order entry protocol, shares no version number with it, and no
+  client ever speaks it.
+
+What this does not yet do is in the replication plan in `decisions.md`:
+answers do not wait for the standby (R2), taking over means a replay
+(R3), and nothing stops an old primary from coming back (R4).
 
 ### apps, bench, capi
 

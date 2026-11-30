@@ -25,6 +25,7 @@
 #include "planck/engine/shard.hpp"
 #include "planck/feed/publisher.hpp"
 #include "planck/recovery/service.hpp"
+#include "planck/replication/sender.hpp"
 #include "planck/gateway/gateway.hpp"
 #include "planck/journal/recorder.hpp"
 #include "planck/journal/replay.hpp"
@@ -54,6 +55,8 @@ constexpr char kUsage[] =
     "  --feed ADDRESS:PORT        market data, UDP. Shard N   (239.255.42.1:30001)\n"
     "                             sends to PORT + N. A multicast group or a plain address.\n"
     "  --retransmit ADDRESS:PORT  feed retransmit requests    (0.0.0.0:30000)\n"
+    "  --replicate ADDRESS:PORT   let a standby (planck-standby) connect here and be\n"
+    "                             sent the journal as it is written. Needs --journal.\n"
     "  --stall-limit MS           stop the venue if a shard cannot hand over its\n"
     "                             output, or the journal's disk does not answer,\n"
     "                             for this long. 0: wait for ever       (10000)\n"
@@ -111,6 +114,8 @@ struct Options {
     net::Endpoint retransmit{net::kAnyAddress, apps::kDefaultRetransmitPort};
     // Port 0 means no recovery service.
     net::Endpoint recovery{net::kAnyAddress, 0};
+    // Port 0 means nobody may follow this venue's journal.
+    net::Endpoint replicate{net::kAnyAddress, 0};
     std::uint32_t shards = 1;
     std::uint32_t symbols = 8;
     std::int32_t band_low = 0;
@@ -142,6 +147,7 @@ struct Options {
     [[nodiscard]] bool journaling() const noexcept { return !journal.empty(); }
     [[nodiscard]] bool restricted() const noexcept { return !clients.empty(); }
     [[nodiscard]] bool recovering() const noexcept { return recovery.port != 0; }
+    [[nodiscard]] bool replicating() const noexcept { return replicate.port != 0; }
 };
 
 // A counter one thread writes and another reads. The components keep plain
@@ -311,6 +317,30 @@ struct RecoveryRuntime {
     }
 };
 
+struct ReplicationRuntime {
+    planck::replication::Sender sender;
+    Lifecycle life;
+    std::thread thread;
+    net::Endpoint endpoint{};
+    Counter following, connections, refused, records, bytes, timeouts, protocol_errors, turned_away;
+
+    void publish_stats() noexcept {
+        const planck::replication::SenderStats& s = sender.stats();
+        std::uint64_t told_no = 0;
+        for (std::size_t i = 1; i < s.verdicts.size(); ++i) {
+            told_no += s.verdicts[i];
+        }
+        following.set(sender.following() ? 1 : 0);
+        connections.set(s.connections);
+        refused.set(s.refused);
+        records.set(s.records);
+        bytes.set(s.bytes);
+        timeouts.set(s.timeouts);
+        protocol_errors.set(s.protocol_errors);
+        turned_away.set(told_no);
+    }
+};
+
 struct JournalRuntime {
     journal::Recorder recorder;
     Lifecycle life;
@@ -359,6 +389,7 @@ struct Venue {
     GatewayRuntime gateway;
     PublisherRuntime publisher;
     RecoveryRuntime recovery;
+    ReplicationRuntime replication;
     JournalRuntime journal;
     // Written by each shard's thread before its life reaches Running.
     std::array<std::uint64_t, core::kMaxShards> fingerprints{};
@@ -612,6 +643,33 @@ void journal_main(Venue& venue, const Options& options) noexcept {
     runtime.publish_times(true);
 }
 
+// Sends the journal to a standby. It reads the files the recorder writes
+// and asks nothing of any other thread, so it is never pinned and never
+// spins.
+void replication_main(Venue& venue, const Options& options) noexcept {
+    ReplicationRuntime& runtime = venue.replication;
+    std::array<core::ShardId, core::kMaxShards> ids{};
+    for (std::uint32_t i = 0; i < options.shards; ++i) {
+        ids[i] = venue.shards[i].shard.id();
+    }
+    planck::replication::SenderConfig config;
+    config.listen = options.replicate;
+    config.directory = options.journal;
+    config.shards = std::span<const core::ShardId>{ids.data(), options.shards};
+    config.recorder = &venue.journal.recorder;
+    Status status = runtime.sender.init(config);
+    if (ok(status)) {
+        status = runtime.sender.local_endpoint(runtime.endpoint);
+    }
+    if (!ok(status)) {
+        fail(runtime.life, status);
+        return;
+    }
+    runtime.life.state.store(State::Running);
+    drive(runtime, venue.stop_io, (options.idle == Idle::Spin) ? Idle::Yield : options.idle,
+          [&runtime]() noexcept { return runtime.sender.poll(); });
+}
+
 // Wait for a thread to finish starting. False if it failed.
 [[nodiscard]] bool started(const Lifecycle& life, const char* what) noexcept {
     while (life.state.load() == State::Starting) {
@@ -715,6 +773,33 @@ void print_stats(const Venue& venue, std::uint32_t shards) noexcept {
                     static_cast<unsigned long long>(r.streams_lost.get()),
                     static_cast<unsigned long long>(p.tee_dropped.get()));
     }
+    const ReplicationRuntime& x = venue.replication;
+    if (x.life.state.load() == State::Running) {
+        // How far the standby is behind what the primary has written, and
+        // how much of that the standby does not yet have on its own disk.
+        std::uint64_t behind = 0;
+        std::uint64_t unsynced = 0;
+        for (std::uint32_t i = 0; i < shards; ++i) {
+            const std::uint64_t written = venue.journal.recorder.written(i);
+            const std::uint64_t theirs = x.sender.standby_written(i);
+            const std::uint64_t safe = x.sender.standby_synced(i);
+            behind += (written > theirs) ? (written - theirs) : 0;
+            unsynced += (written > safe) ? (written - safe) : 0;
+        }
+        std::printf("stats replication following=%llu connections=%llu refused=%llu "
+                    "turned_away=%llu records=%llu bytes=%llu behind=%llu unsynced=%llu "
+                    "timeouts=%llu protocol_errors=%llu\n",
+                    static_cast<unsigned long long>(x.following.get()),
+                    static_cast<unsigned long long>(x.connections.get()),
+                    static_cast<unsigned long long>(x.refused.get()),
+                    static_cast<unsigned long long>(x.turned_away.get()),
+                    static_cast<unsigned long long>(x.records.get()),
+                    static_cast<unsigned long long>(x.bytes.get()),
+                    static_cast<unsigned long long>(behind),
+                    static_cast<unsigned long long>(unsynced),
+                    static_cast<unsigned long long>(x.timeouts.get()),
+                    static_cast<unsigned long long>(x.protocol_errors.get()));
+    }
     if (g.latency_count.get() != 0) {
         std::printf("stats latency reports=%llu p50_ns=%llu p99_ns=%llu p999_ns=%llu max_ns=%llu\n",
                     static_cast<unsigned long long>(g.latency_count.get()),
@@ -779,6 +864,11 @@ void print_stats(const Venue& venue, std::uint32_t shards) noexcept {
     }
     if (options.retain_reports == 0) {
         options.retain_sessions = 0;
+    }
+    if (options.replicating() && !options.journaling()) {
+        std::fprintf(stderr, "planckd: --replicate needs --journal: the journal is what a "
+                             "standby is sent\n");
+        return false;
     }
     if (options.durable && !options.journaling()) {
         std::fprintf(stderr, "planckd: --durable needs --journal: there is no disk to wait for\n");
@@ -859,6 +949,7 @@ void print_stats(const Venue& venue, std::uint32_t shards) noexcept {
         args.endpoint("--listen", options.listen) && args.endpoint("--feed", options.feed) &&
         args.endpoint("--retransmit", options.retransmit) &&
         args.endpoint("--recovery", options.recovery) &&
+        args.endpoint("--replicate", options.replicate) &&
         args.number<std::uint32_t>("--shards", options.shards, 1, core::kMaxShards) &&
         args.number<std::uint32_t>("--symbols", options.symbols, 1, core::kMaxSymbols - 1) &&
         args.number<std::int32_t>("--band-low", options.band_low, -(1 << 30), 1 << 30) &&
@@ -932,6 +1023,7 @@ void shut_down(Venue& venue, std::uint32_t shards) noexcept {
     join(venue.gateway.thread);
     join(venue.publisher.thread);
     join(venue.recovery.thread);
+    join(venue.replication.thread);
     venue.stop_journal.store(true);
     join(venue.journal.thread);
 }
@@ -1001,6 +1093,14 @@ void shut_down(Venue& venue, std::uint32_t shards) noexcept {
             return false;
         }
     }
+    // The journal files exist now, and the recorder says how far each goes.
+    if (options.replicating()) {
+        venue.replication.thread =
+            std::thread([&venue, &options] { replication_main(venue, options); });
+        if (!started(venue.replication.life, "replication")) {
+            return false;
+        }
+    }
 
     // Clients last, once there is a venue for them to talk to. A session id
     // is a client id, so the orders the journal rebuilt belong to the same
@@ -1064,6 +1164,12 @@ void print_banner(const Venue& venue, const Options& options) noexcept {
     } else {
         std::printf("feed recovery: none. A subscriber that falls further behind than the "
                     "retransmit history cannot catch up (--recovery)\n");
+    }
+    if (options.replicating()) {
+        std::printf("replication: a standby may follow on %s\n",
+                    apps::format_endpoint(venue.replication.endpoint).c_str());
+    } else if (options.journaling()) {
+        std::printf("replication: none. This is the only copy of the journal (--replicate)\n");
     }
     if (options.journaling()) {
         std::printf("journal in %.*s, synced within %u ms\n",

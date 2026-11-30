@@ -22,7 +22,7 @@ on real hardware yet, and several product decisions are still open. Read
 | Compilers | GCC 13 or later, Clang 18 or later |
 | Platform | Linux on x86-64. AArch64 paths exist and are untested. |
 | Build | CMake 3.25 or later with Ninja, driven by `./build.sh` |
-| Tests | 466, in ten build configurations |
+| Tests | 492, in ten build configurations |
 | Size | about 7,700 lines of library, 7,900 of tests |
 
 ## Quick start
@@ -41,7 +41,8 @@ More in [docs/quick_start.md](docs/quick_start.md).
 ```
 include/planck/   the library's headers, one directory per module
 src/              the library's sources, same layout
-apps/             planckd (the venue), planck-client, planck-mdtap, planck-replay
+apps/             planckd (the venue), planck-standby, planck-client, planck-mdtap,
+                  planck-replay
 bench/            planck-bench (in process) and planck-loadgen (over TCP)
 capi/             libplanck.so: the matching engine behind a C interface
 rust/             planck-wire: the wire protocol as a Rust crate, for clients
@@ -138,6 +139,9 @@ What the venue does today:
   from the journal (S-41).
 - **Stops if it cannot record.** A venue whose journal fails shuts down
   instead of trading on unrecorded (S-37).
+- **Keeps a copy on another machine.** `planck-standby` follows a venue
+  and holds its journal, byte for byte. A venue started on that copy is
+  the first one as of its last record (S-43).
 - **Says what is stuck.** If a thread or the disk stops taking a shard's
   output, the venue names it and stops, where it used to hang (S-42).
 - **Publishes market data** over UDP with gap recovery by retransmission.
@@ -152,6 +156,9 @@ read first, is [weaknesses.md](docs/weaknesses.md):
   of what clients were told. `planckd --durable` tells nobody anything
   until it is on disk, at the cost of one sync on every answer (S-36,
   W-70). What that costs on a real disk is not measured yet.
+- **A standby is not yet a failover.** Replication is asynchronous,
+  taking over is by hand and by replay, and nothing stops an old primary
+  from coming back (W-124, W-125, W-126). Steps R2 to R4.
 - **The retransmit port answers addresses nobody has proved.** It is
   rationed, so it is a small reflector and not an unlimited one (W-116).
 - **Only the last 1024 reports are held for a client,** in memory, and

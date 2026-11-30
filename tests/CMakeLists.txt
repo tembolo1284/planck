@@ -22,7 +22,8 @@ function(planck_add_test name)
     add_executable(${name} ${ARG_SOURCES})
     target_include_directories(${name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(${name} PRIVATE planck::gateway planck::feed planck::journal
-                                          planck::recovery GTest::gtest_main)
+                                          planck::recovery planck::replication
+                                          GTest::gtest_main)
     # A test that hangs is a failed test. Without a timeout CTest waits 25 minutes.
     gtest_discover_tests(${name} PROPERTIES LABELS ${ARG_LABEL} TIMEOUT 120 DISCOVERY_TIMEOUT 60)
 endfunction()
@@ -68,6 +69,7 @@ planck_add_test(planck_integration_tests LABEL integration SOURCES
     integration/full_stack_test.cpp
     integration/journal_thread_test.cpp
     integration/recovery_test.cpp
+    integration/replication_test.cpp
 )
 
 if(TARGET planckd)
@@ -81,6 +83,12 @@ if(TARGET planckd)
     add_test(NAME apps_smoke
              COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/e2e/apps_smoke.sh $<TARGET_FILE_DIR:planckd>)
     set_tests_properties(apps_smoke PROPERTIES LABELS e2e TIMEOUT 120)
+
+    # A venue, its standby, and a promotion, as separate processes.
+    add_test(NAME replication_smoke
+             COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/e2e/replication_smoke.sh
+                     $<TARGET_FILE_DIR:planckd>)
+    set_tests_properties(replication_smoke PROPERTIES LABELS e2e TIMEOUT 120)
 endif()
 
 if(TARGET planck-bench)

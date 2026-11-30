@@ -148,6 +148,14 @@ add_library(planck_journal STATIC
 add_library(planck::journal ALIAS planck_journal)
 target_link_libraries(planck_journal PUBLIC planck_engine)
 
+# Copying a venue's journal to a standby as it is written.
+add_library(planck_replication STATIC
+    src/replication/receiver.cpp
+    src/replication/sender.cpp
+)
+add_library(planck::replication ALIAS planck_replication)
+target_link_libraries(planck_replication PUBLIC planck_journal planck_net)
+
 # Before any subdirectory, so that tests declared next to the code they
 # check are registered too.
 if(PLANCK_BUILD_TESTS)

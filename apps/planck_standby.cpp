@@ -1,0 +1,166 @@
+// planck-standby: follow a venue and keep a copy of its journal.
+
+#include <array>
+#include <atomic>
+#include <cerrno>
+#include <cstdint>
+#include <cstdio>
+#include <ctime>
+#include <memory>
+#include <string_view>
+
+#include <sys/stat.h>
+
+#include "planck/core/status.hpp"
+#include "planck/core/types.hpp"
+#include "planck/net/socket.hpp"
+#include "planck/replication/receiver.hpp"
+#include "planck/sys/clock.hpp"
+#include "support.hpp"
+
+namespace {
+
+using planck::core::ok;
+using planck::core::Status;
+namespace apps = planck::apps;
+namespace core = planck::core;
+namespace net = planck::net;
+namespace replication = planck::replication;
+namespace sys = planck::sys;
+
+constexpr char kUsage[] =
+    "planck-standby: follow a planck venue and keep a copy of its journal\n"
+    "\n"
+    "  --primary ADDRESS:PORT   the venue's --replicate address\n"
+    "  --journal DIR            where to keep the copy. Made if it is not there.\n"
+    "  --journal-sync MS        have what arrives on disk within this long. 0 syncs\n"
+    "                           every batch as it arrives                    (10)\n"
+    "  --stats SECONDS          say how far it has got this often. 0: never   (5)\n"
+    "\n"
+    "The files it writes are the primary's, byte for byte, as far as they go. To take\n"
+    "over from a primary that is gone: stop this, and start planckd with the same\n"
+    "options as the primary and --journal DIR.\n"
+    "\n"
+    "Exit status: 0 when stopped by a signal, 3 if this copy and the primary's journal\n"
+    "are not the same history, in which case nothing here is changed.\n";
+
+void explain(replication::Verdict why, std::uint16_t shard) noexcept {
+    const std::string_view name = replication::to_string(why);
+    std::fprintf(stderr, "planck-standby: REFUSED: %.*s, shard %u\n",
+                 static_cast<int>(name.size()), name.data(), shard);
+    switch (why) {
+        case replication::Verdict::Ahead:
+            std::fprintf(stderr,
+                         "planck-standby: this copy holds records the primary does not. The "
+                         "primary lost the end of its journal, and this is now the better "
+                         "copy. Nothing here was changed. To keep it, promote this standby. "
+                         "To follow that primary all the same, start again with an empty "
+                         "--journal directory.\n");
+            break;
+        case replication::Verdict::Diverged:
+            std::fprintf(stderr,
+                         "planck-standby: this copy and the primary's journal are different "
+                         "histories. Nothing here was changed. Decide which to keep. To "
+                         "follow that primary, start again with an empty --journal "
+                         "directory.\n");
+            break;
+        case replication::Verdict::UnknownShard:
+            std::fprintf(stderr, "planck-standby: the primary's shards are not the ones this "
+                                 "copy was made from. It is another venue.\n");
+            break;
+        case replication::Verdict::BadVersion:
+            std::fprintf(stderr, "planck-standby: the primary speaks another version of the "
+                                 "replication protocol. Use the same build for both.\n");
+            break;
+        case replication::Verdict::Go:
+            break;
+    }
+}
+
+void report(const replication::Receiver& receiver, const char* what) noexcept {
+    for (std::size_t i = 0; i < receiver.shards(); ++i) {
+        std::printf("%s shard=%u written=%llu synced=%llu\n", what, receiver.shard_id(i),
+                    static_cast<unsigned long long>(receiver.written(i)),
+                    static_cast<unsigned long long>(receiver.synced(i)));
+    }
+}
+
+int run(net::Endpoint primary, std::string_view directory, std::uint32_t sync_ms,
+        std::uint32_t stats_seconds) noexcept {
+    // The string came from argv, so it ends in a terminator.
+    if (::mkdir(directory.data(), 0755) != 0 && errno != EEXIST) {
+        std::fprintf(stderr, "planck-standby: cannot create the journal directory %s\n",
+                     directory.data());
+        return 1;
+    }
+    replication::ReceiverConfig config;
+    config.primary = primary;
+    config.directory = directory;
+    config.sync_interval = core::Nanos{std::uint64_t{sync_ms} * 1'000'000};
+    // Too big for the stack.
+    const std::unique_ptr<replication::Receiver> receiver{new replication::Receiver};
+    if (const Status status = receiver->init(config); !ok(status)) {
+        const std::string_view reason = core::to_string(status);
+        std::fprintf(stderr, "planck-standby: cannot start: %.*s\n",
+                     static_cast<int>(reason.size()), reason.data());
+        return 1;
+    }
+    std::printf("standby of %s, journal in %.*s, synced within %u ms\n",
+                apps::format_endpoint(primary).c_str(), static_cast<int>(directory.size()),
+                directory.data(), sync_ms);
+
+    const std::atomic<bool>& stop = apps::stop_on_signal();
+    const timespec nap{.tv_sec = 0, .tv_nsec = 100'000};
+    constexpr std::uint64_t kSecond = 1'000'000'000;
+    std::uint64_t next_report = sys::monotonic_now().raw() + stats_seconds * kSecond;
+    bool following = false;
+    while (!stop.load(std::memory_order_relaxed) && !receiver->refused()) {
+        if (receiver->poll() == 0) {
+            static_cast<void>(::nanosleep(&nap, nullptr));
+        }
+        if (receiver->following() != following) {
+            following = receiver->following();
+            if (following) {
+                report(*receiver, "following from");
+            } else {
+                std::printf("lost the primary. Trying again\n");
+            }
+        }
+        if (stats_seconds != 0 && sys::monotonic_now().raw() >= next_report) {
+            report(*receiver, "standby");
+            next_report += stats_seconds * kSecond;
+        }
+    }
+    if (receiver->refused()) {
+        explain(receiver->why(), receiver->refused_shard());
+        return 3;
+    }
+    receiver->finish();
+    report(*receiver, "left at");
+    return 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    static_cast<void>(std::setvbuf(stdout, nullptr, _IOLBF, 0));
+    apps::Args args(argc, argv);
+    if (args.flag("--help")) {
+        std::fputs(kUsage, stdout);
+        return 0;
+    }
+    net::Endpoint primary{};
+    std::string_view directory{};
+    std::uint32_t sync_ms = 10;
+    std::uint32_t stats_seconds = 5;
+    if (!args.endpoint("--primary", primary) || !args.text("--journal", directory) ||
+        !args.number<std::uint32_t>("--journal-sync", sync_ms, 0, 60'000) ||
+        !args.number<std::uint32_t>("--stats", stats_seconds, 0, 86'400) || !args.finish()) {
+        return 2;
+    }
+    if (primary.port == 0 || directory.empty()) {
+        std::fprintf(stderr, "planck-standby: needs --primary and --journal\n");
+        return 2;
+    }
+    return run(primary, directory, sync_ms, stats_seconds);
+}

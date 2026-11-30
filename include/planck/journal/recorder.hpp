@@ -93,6 +93,14 @@ public:
     [[nodiscard]] bool failed() const noexcept { return failed_; }
     // What that failure was.
     [[nodiscard]] core::Status error() const noexcept { return error_; }
+    // How many records of stream `index` have been handed to the kernel:
+    // the sequence number of the last one, which is where the file ends.
+    // Any thread. Whoever copies the journal elsewhere reads the file up
+    // to here and no further, so that it never copies half a record.
+    [[nodiscard]] std::uint64_t written(std::size_t index) const noexcept {
+        return streams_[index].written.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] std::size_t streams() const noexcept { return stream_count_; }
     // When the sync now in progress began, by the recorder's clock, or zero
     // if none is. Any thread. A sync that the disk does not answer is not
     // a failure the recorder can report: it is still inside the call. This
@@ -133,6 +141,7 @@ private:
         Writer writer{};
         // Handed to the kernel but not yet known to be on the disk.
         bool unsynced = false;
+        std::atomic<std::uint64_t> written{0};
         std::size_t waiting_count = 0;
         std::array<Waiting, kMaxWaiting> waiting{};
     };

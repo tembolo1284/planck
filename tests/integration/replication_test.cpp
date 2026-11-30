@@ -1,0 +1,882 @@
+#include <gtest/gtest.h>
+
+#include <array>
+#include <chrono>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <random>
+#include <string>
+#include <vector>
+
+#include "planck/engine/shard.hpp"
+#include "planck/journal/format.hpp"
+#include "planck/journal/recorder.hpp"
+#include "planck/journal/replay.hpp"
+#include "planck/net/socket.hpp"
+#include "planck/replication/link.hpp"
+#include "planck/replication/receiver.hpp"
+#include "planck/replication/sender.hpp"
+#include "support/fixtures.hpp"
+#include "support/shard_harness.hpp"
+#include "support/temp_dir.hpp"
+
+namespace planck::replication {
+namespace {
+
+using core::Status;
+using Bytes = std::vector<char>;
+
+constexpr std::uint64_t kSecond = 1'000'000'000;
+
+// The clock both ends run by. A test moves it.
+std::uint64_t g_now = 0;
+std::uint64_t test_clock() noexcept {
+    return g_now;
+}
+
+Bytes file_bytes(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+}
+
+// A venue as far as its journal is concerned: two shards, a recorder
+// writing their journals to a directory, and a sender offering them to a
+// standby. Driven by hand, one pass at a time.
+struct Primary {
+    static constexpr std::array<std::uint8_t, 2> kIds{2, 5};
+
+    std::array<std::unique_ptr<engine::Shard>, 2> shards;
+    std::array<engine::Shard*, 2> pointers{};
+    std::array<std::uint64_t, 2> fingerprints{};
+    std::array<core::ShardId, 2> ids{core::ShardId{2}, core::ShardId{5}};
+    std::unique_ptr<journal::Recorder> recorder;
+    std::unique_ptr<Sender> sender;
+    net::Endpoint endpoint{};
+    std::string directory;
+    std::mt19937_64 rng{3};
+    std::uint64_t next_id = 1;
+
+    static engine::ShardConfig config(std::uint8_t id) {
+        engine::ShardConfig made = test::small_shard();
+        made.shard = core::ShardId{id};
+        made.journal_ring_capacity = 1U << 12;
+        return made;
+    }
+
+    // Bring the shards up from whatever journals the directory holds.
+    Status start(const std::string& where, net::Endpoint listen = {net::kLoopback, 0}) {
+        directory = where;
+        for (std::size_t i = 0; i < 2; ++i) {
+            const engine::ShardConfig made = config(kIds[i]);
+            shards[i] = std::make_unique<engine::Shard>();
+            if (const Status status = shards[i]->init(made); status != Status::Ok) {
+                return status;
+            }
+            pointers[i] = shards[i].get();
+            fingerprints[i] = journal::fingerprint(made);
+            journal::Path path;
+            if (const Status status = journal::shard_path(where, ids[i], path);
+                status != Status::Ok) {
+                return status;
+            }
+            journal::ReplayResult replayed;
+            const Status status =
+                journal::replay(path.c_str(), *shards[i], fingerprints[i], replayed,
+                                [this, i]() noexcept { drain(i); });
+            if (status != Status::Ok) {
+                return status;
+            }
+            drain(i);
+        }
+        journal::RecorderConfig recorder_config;
+        recorder_config.shards = pointers;
+        recorder_config.fingerprints = fingerprints;
+        recorder_config.directory = directory;
+        recorder_config.sync_interval = core::Nanos{0};
+        recorder = std::make_unique<journal::Recorder>();
+        if (const Status status = recorder->init(recorder_config); status != Status::Ok) {
+            return status;
+        }
+        SenderConfig sender_config;
+        sender_config.listen = listen;
+        sender_config.directory = directory;
+        sender_config.shards = ids;
+        sender_config.recorder = recorder.get();
+        sender_config.clock = test_clock;
+        sender = std::make_unique<Sender>();
+        if (const Status status = sender->init(sender_config); status != Status::Ok) {
+            return status;
+        }
+        return sender->local_endpoint(endpoint);
+    }
+
+    void drain(std::size_t i) noexcept {
+        shards[i]->reports().drain(1U << 20, [](const engine::Report&) noexcept {});
+        shards[i]->market().drain(1U << 20, [](const engine::MarketEvent&) noexcept {});
+    }
+
+    // Orders that rest, cross and are refused, on both shards.
+    void trade(std::size_t commands) {
+        for (std::size_t sent = 0; sent < commands; ++sent) {
+            const std::size_t i = rng() % 2;
+            const auto session = static_cast<std::uint16_t>(1 + rng() % 4);
+            const core::Side side = (rng() % 2 == 0) ? core::Side::Buy : core::Side::Sell;
+            const auto price = static_cast<std::int32_t>(995 + rng() % 11);
+            const auto qty = static_cast<std::uint32_t>(1 + rng() % 5);
+            ASSERT_TRUE(shards[i]->commands().try_push(
+                test::new_order(session, 3, side, price, qty, next_id++)));
+            static_cast<void>(shards[i]->poll());
+            drain(i);
+            if (sent % 64 == 0) {
+                static_cast<void>(recorder->poll());
+            }
+        }
+        static_cast<void>(recorder->poll());
+    }
+
+    [[nodiscard]] std::string file(std::size_t i) const {
+        journal::Path path;
+        EXPECT_EQ(journal::shard_path(directory, ids[i], path), Status::Ok);
+        return path.c_str();
+    }
+};
+
+class ReplicationTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        g_now = 1000 * kSecond;
+        ASSERT_TRUE(primary_dir_.ok() && standby_dir_.ok());
+        ASSERT_EQ(primary_.start(primary_dir_.path()), Status::Ok);
+    }
+
+    std::unique_ptr<Receiver> standby(net::Endpoint primary = {},
+                                      core::Nanos sync_interval = core::Nanos{0}) {
+        ReceiverConfig config;
+        config.primary = (primary.port != 0) ? primary : primary_.endpoint;
+        config.directory = standby_dir_.path();
+        config.sync_interval = sync_interval;
+        config.clock = test_clock;
+        auto made = std::make_unique<Receiver>();
+        EXPECT_EQ(made->init(config), Status::Ok);
+        return made;
+    }
+
+    // Let the two talk until the standby has, on disk, everything the
+    // primary has written, or five seconds pass.
+    void converse(Primary& primary, Receiver& receiver) {
+        const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        const auto level = [&] {
+            if (receiver.shards() != 2) {
+                return false;
+            }
+            for (std::size_t i = 0; i < 2; ++i) {
+                if (receiver.synced(i) != primary.recorder->written(i) ||
+                    primary.sender->standby_synced(i) != primary.recorder->written(i)) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        while (!level() && !receiver.refused() &&
+               std::chrono::steady_clock::now() < give_up) {
+            talk(primary, receiver);
+        }
+    }
+    static void talk(Primary& primary, Receiver& receiver) {
+        static_cast<void>(primary.recorder->poll());
+        static_cast<void>(primary.sender->poll());
+        static_cast<void>(receiver.poll());
+    }
+    void talk_for(Primary& primary, Receiver& receiver, int passes) {
+        for (int i = 0; i < passes; ++i) {
+            talk(primary, receiver);
+            std::this_thread::yield();
+        }
+    }
+
+    [[nodiscard]] std::string standby_file(std::size_t i) const {
+        journal::Path path;
+        EXPECT_EQ(journal::shard_path(standby_dir_.path(), primary_.ids[i], path), Status::Ok);
+        return path.c_str();
+    }
+    void expect_same_files() {
+        for (std::size_t i = 0; i < 2; ++i) {
+            const Bytes theirs = file_bytes(primary_.file(i));
+            EXPECT_GT(theirs.size(), sizeof(journal::FileHeader));
+            EXPECT_EQ(file_bytes(standby_file(i)), theirs) << "shard " << i;
+        }
+    }
+
+    test::TempDir primary_dir_;
+    test::TempDir standby_dir_;
+    Primary primary_;
+};
+
+TEST_F(ReplicationTest, AStandbyEndsWithThePrimarysFilesByteForByte) {
+    const auto receiver = standby();
+    primary_.trade(test::scaled(6000));
+    converse(primary_, *receiver);
+
+    ASSERT_TRUE(receiver->following());
+    EXPECT_TRUE(primary_.sender->following());
+    expect_same_files();
+    std::uint64_t records = 0;
+    for (std::size_t i = 0; i < 2; ++i) {
+        EXPECT_EQ(receiver->written(i), primary_.recorder->written(i));
+        EXPECT_EQ(primary_.sender->standby_written(i), primary_.recorder->written(i));
+        EXPECT_EQ(primary_.sender->standby_synced(i), primary_.recorder->written(i));
+        records += primary_.recorder->written(i);
+    }
+    EXPECT_EQ(receiver->stats().records, records);
+    EXPECT_EQ(primary_.sender->stats().records, records);
+    EXPECT_EQ(receiver->stats().failures, 0U);
+    EXPECT_EQ(receiver->stats().attached, 1U);
+
+    // And it keeps up as the primary goes on.
+    primary_.trade(500);
+    converse(primary_, *receiver);
+    expect_same_files();
+}
+
+TEST_F(ReplicationTest, TheRecorderSaysHowFarEachFileGoes) {
+    primary_.trade(500);
+    for (std::size_t i = 0; i < 2; ++i) {
+        const std::uint64_t records =
+            (file_bytes(primary_.file(i)).size() - sizeof(journal::FileHeader)) /
+            sizeof(journal::Record);
+        EXPECT_GT(records, 100U);
+        EXPECT_EQ(primary_.recorder->written(i), records);
+        EXPECT_EQ(primary_.recorder->written(i), primary_.shards[i]->sequence());
+    }
+    // And says the same of a file it finds already there.
+    const std::uint64_t before = primary_.recorder->written(0);
+    primary_ = Primary{};
+    ASSERT_EQ(primary_.start(primary_dir_.path()), Status::Ok);
+    EXPECT_EQ(primary_.recorder->written(0), before);
+}
+
+TEST_F(ReplicationTest, AVenueStartedOnTheStandbysFilesIsThePrimary) {
+    const auto receiver = standby();
+    primary_.trade(test::scaled(4000));
+    converse(primary_, *receiver);
+    receiver->finish();
+
+    // Promotion, as it is done: stop the standby, start a venue on its
+    // directory.
+    Primary promoted;
+    ASSERT_EQ(promoted.start(standby_dir_.path()), Status::Ok);
+    for (std::size_t i = 0; i < 2; ++i) {
+        EXPECT_EQ(promoted.shards[i]->sequence(), primary_.shards[i]->sequence());
+        EXPECT_EQ(promoted.shards[i]->store().in_use(), primary_.shards[i]->store().in_use());
+        EXPECT_EQ(promoted.shards[i]->stats().trades, primary_.shards[i]->stats().trades);
+        EXPECT_GT(promoted.shards[i]->store().in_use(), 0U);
+    }
+}
+
+TEST_F(ReplicationTest, AStandbySaysARecordIsOnItsDiskOnlyOnceItIs) {
+    // It syncs once a second, and the clock stands still after the first.
+    const auto receiver = standby({}, core::Nanos{kSecond});
+    primary_.trade(100);
+    talk_for(primary_, *receiver, 400);
+    const std::uint64_t first = primary_.recorder->written(0);
+    ASSERT_EQ(receiver->synced(0), first);
+
+    primary_.trade(300);
+    talk_for(primary_, *receiver, 400);
+    const std::uint64_t written = primary_.recorder->written(0);
+    ASSERT_GT(written, first + 50);
+    ASSERT_EQ(receiver->written(0), written);
+    EXPECT_EQ(primary_.sender->standby_written(0), written);
+    EXPECT_EQ(receiver->synced(0), first);
+    EXPECT_EQ(primary_.sender->standby_synced(0), first)
+        << "the primary was told of records on a disk they had not reached";
+
+    g_now += kSecond;
+    talk_for(primary_, *receiver, 50);
+    EXPECT_EQ(receiver->synced(0), written);
+    EXPECT_EQ(primary_.sender->standby_synced(0), written);
+}
+
+TEST_F(ReplicationTest, AStandbyThatConnectsLateIsSentWhatItMissed) {
+    primary_.trade(3000);
+    const auto receiver = standby();
+    converse(primary_, *receiver);
+    ASSERT_TRUE(receiver->following());
+    expect_same_files();
+}
+
+TEST_F(ReplicationTest, AStandbyThatComesBackCarriesOnFromWhereItWas) {
+    auto receiver = standby();
+    primary_.trade(1000);
+    converse(primary_, *receiver);
+    const std::uint64_t had = receiver->written(0) + receiver->written(1);
+    receiver.reset();  // it stops
+
+    primary_.trade(700);
+    g_now += 10 * kSecond;  // long enough for the primary to give up on it
+    static_cast<void>(primary_.sender->poll());
+    EXPECT_FALSE(primary_.sender->following());
+
+    receiver = standby();
+    converse(primary_, *receiver);
+    ASSERT_TRUE(receiver->following());
+    expect_same_files();
+    const std::uint64_t has = receiver->written(0) + receiver->written(1);
+    EXPECT_EQ(receiver->stats().records, has - had) << "it was sent what it already held";
+    EXPECT_EQ(primary_.sender->stats().connections, 2U);
+}
+
+TEST_F(ReplicationTest, ARecordCutShortOnTheStandbyIsCutOffAndFetchedAgain) {
+    auto receiver = standby();
+    primary_.trade(400);
+    converse(primary_, *receiver);
+    receiver.reset();
+    {
+        // It died half way through writing a record.
+        std::ofstream out(standby_file(0), std::ios::binary | std::ios::app);
+        out.write("half a record, no more", 22);
+    }
+    primary_.trade(100);
+    g_now += 10 * kSecond;
+    static_cast<void>(primary_.sender->poll());
+
+    receiver = standby();
+    converse(primary_, *receiver);
+    ASSERT_TRUE(receiver->following());
+    EXPECT_EQ(receiver->stats().truncated_bytes, 22U);
+    expect_same_files();
+}
+
+TEST_F(ReplicationTest, OnlyOneStandbyAtATime) {
+    const auto first = standby();
+    primary_.trade(200);
+    converse(primary_, *first);
+    ASSERT_TRUE(first->following());
+
+    test::TempDir elsewhere;
+    ReceiverConfig config;
+    config.primary = primary_.endpoint;
+    config.directory = elsewhere.path();
+    config.clock = test_clock;
+    Receiver second;
+    ASSERT_EQ(second.init(config), Status::Ok);
+    for (int i = 0; i < 200; ++i) {
+        talk(primary_, *first);
+        static_cast<void>(second.poll());
+    }
+    EXPECT_FALSE(second.following());
+    EXPECT_FALSE(second.refused()) << "it is not wrong, only second: it may try again later";
+    EXPECT_GE(primary_.sender->stats().refused, 1U);
+    EXPECT_TRUE(first->following());
+    primary_.trade(200);
+    converse(primary_, *first);
+    expect_same_files();
+}
+
+// A primary that crashed and lost the end of its journal, which the
+// standby had already been sent.
+class ReplicationAfterACrash : public ReplicationTest {
+protected:
+    // Replicate `records_each` commands or so, stop everything, and bring
+    // the primary back with only the first `kept` records of shard 0.
+    void crash_keeping(std::uint64_t kept) {
+        {
+            const auto receiver = standby();
+            primary_.trade(600);
+            converse(primary_, *receiver);
+            receiver->finish();
+            ASSERT_GT(receiver->written(0), kept + 20);
+            standby_before_ = file_bytes(standby_file(0));
+        }
+        const std::string path = primary_.file(0);
+        primary_ = Primary{};
+        std::filesystem::resize_file(
+            path, sizeof(journal::FileHeader) + kept * sizeof(journal::Record));
+        ASSERT_EQ(primary_.start(primary_dir_.path()), Status::Ok);
+        ASSERT_EQ(primary_.recorder->written(0), kept);
+    }
+
+    Bytes standby_before_;
+};
+
+TEST_F(ReplicationAfterACrash, AStandbyThatHoldsMoreThanThePrimaryIsToldSoAndKeepsIt) {
+    crash_keeping(50);
+    const auto receiver = standby();
+    converse(primary_, *receiver);
+    ASSERT_TRUE(receiver->refused());
+    EXPECT_EQ(receiver->why(), Verdict::Ahead);
+    EXPECT_EQ(receiver->refused_shard(), 2);
+    EXPECT_FALSE(primary_.sender->following());
+    EXPECT_EQ(primary_.sender->stats().verdicts[std::to_underlying(Verdict::Ahead)], 1U);
+    EXPECT_EQ(file_bytes(standby_file(0)), standby_before_)
+        << "the better copy of the journal was changed";
+    // It does not keep knocking.
+    const std::uint64_t connections = primary_.sender->stats().connections;
+    g_now += 60 * kSecond;
+    talk_for(primary_, *receiver, 50);
+    EXPECT_EQ(primary_.sender->stats().connections, connections);
+}
+
+TEST_F(ReplicationAfterACrash, AStandbyWhoseJournalPartedFromThePrimarysIsToldSoAndKeepsIt) {
+    crash_keeping(50);
+    // The primary carries on, and writes other records where the lost ones
+    // were. Now it holds more than the standby, and not the same.
+    primary_.trade(4000);
+    ASSERT_GT(primary_.recorder->written(0), 1000U);
+    const auto receiver = standby();
+    converse(primary_, *receiver);
+    ASSERT_TRUE(receiver->refused());
+    EXPECT_EQ(receiver->why(), Verdict::Diverged);
+    EXPECT_EQ(file_bytes(standby_file(0)), standby_before_);
+    EXPECT_FALSE(primary_.sender->following());
+}
+
+TEST_F(ReplicationTest, AStandbyHoldingAnotherVenuesJournalStopsAndKeepsIt) {
+    {
+        // Another venue altogether once wrote here.
+        Primary other;
+        ASSERT_EQ(other.start(standby_dir_.path()), Status::Ok);
+        other.trade(50);
+    }
+    const Bytes before = file_bytes(standby_file(0));
+    primary_.trade(50);
+    const auto receiver = standby();
+    converse(primary_, *receiver);
+    ASSERT_TRUE(receiver->refused());
+    EXPECT_EQ(receiver->why(), Verdict::Diverged);
+    EXPECT_EQ(file_bytes(standby_file(0)), before);
+}
+
+TEST_F(ReplicationTest, AStandbyThatGoesQuietIsGivenUpOnAndOneThatDoesNotIsKept) {
+    const auto receiver = standby();
+    primary_.trade(100);
+    converse(primary_, *receiver);
+    ASSERT_TRUE(primary_.sender->following());
+
+    // An idle link, for a minute, in steps shorter than a heartbeat: both
+    // ends keep saying they are there.
+    for (int i = 0; i < 150; ++i) {
+        g_now += 400'000'000;
+        talk(primary_, *receiver);
+        talk(primary_, *receiver);
+    }
+    EXPECT_TRUE(primary_.sender->following());
+    EXPECT_TRUE(receiver->following());
+    EXPECT_EQ(primary_.sender->stats().timeouts, 0U);
+    EXPECT_EQ(receiver->stats().failures, 0U);
+
+    // Then the standby stops answering, without hanging up.
+    for (int i = 0; i < 20; ++i) {
+        g_now += 400'000'000;
+        static_cast<void>(primary_.sender->poll());
+    }
+    EXPECT_FALSE(primary_.sender->following());
+    EXPECT_EQ(primary_.sender->stats().timeouts, 1U);
+
+    // And the standby, finding the link gone, tries again and is taken back.
+    g_now += 10 * kSecond;
+    for (int i = 0; i < 2000 && !primary_.sender->following(); ++i) {
+        g_now += 1'000'000;  // its quarter of a second has to pass
+        talk(primary_, *receiver);
+    }
+    primary_.trade(50);
+    converse(primary_, *receiver);
+    EXPECT_TRUE(primary_.sender->following());
+    EXPECT_TRUE(receiver->following());
+    EXPECT_GE(receiver->stats().failures, 1U);
+    expect_same_files();
+}
+
+TEST_F(ReplicationTest, WithNoPrimaryThereAStandbyKeepsTryingAtItsOwnPace) {
+    net::Endpoint nowhere;
+    {
+        net::Socket once;
+        ASSERT_EQ(net::tcp_listen({net::kLoopback, 0}, once), Status::Ok);
+        ASSERT_EQ(once.local_endpoint(nowhere), Status::Ok);
+    }
+    const auto receiver = standby(nowhere);
+    for (int step = 0; step < 10; ++step) {
+        for (int i = 0; i < 50; ++i) {
+            static_cast<void>(receiver->poll());
+        }
+        g_now += 100'000'000;
+    }
+    // One second, at one try every quarter of a second.
+    EXPECT_GE(receiver->stats().failures, 3U);
+    EXPECT_LE(receiver->stats().failures, 5U);
+    EXPECT_FALSE(receiver->refused());
+    EXPECT_FALSE(receiver->following());
+    EXPECT_EQ(receiver->shards(), 0U);
+}
+
+// ---- each end against something that is not the other ----
+
+// A socket that speaks for a standby, badly.
+class ReplicationStrangers : public ReplicationTest {
+protected:
+    net::Socket dial() {
+        net::Socket socket;
+        EXPECT_EQ(net::tcp_connect(primary_.endpoint, socket), Status::Ok);
+        return socket;
+    }
+    template <typename T>
+    static void send(net::Socket& socket, const T& message) {
+        const auto* const first = reinterpret_cast<const std::byte*>(&message);
+        ASSERT_EQ(socket.send({first, sizeof(T)}).bytes, sizeof(T));
+    }
+    // True once the primary has hung up.
+    bool hung_up(net::Socket& socket) {
+        std::array<std::byte, 4096> sink{};
+        const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (std::chrono::steady_clock::now() < give_up) {
+            static_cast<void>(primary_.sender->poll());
+            const net::IoResult result = socket.receive(sink);
+            if (result.status != Status::Ok && result.status != Status::WouldBlock) {
+                return true;
+            }
+        }
+        return false;
+    }
+    // Get as far as being sent records, as a real standby with nothing.
+    void attach(net::Socket& socket) {
+        send(socket, Hello{});
+        for (const std::uint16_t shard : {std::uint16_t{2}, std::uint16_t{5}}) {
+            Position position;
+            position.shard = shard;
+            send(socket, position);
+        }
+        for (int i = 0; i < 200 && !primary_.sender->following(); ++i) {
+            static_cast<void>(primary_.sender->poll());
+        }
+        ASSERT_TRUE(primary_.sender->following());
+    }
+};
+
+TEST_F(ReplicationStrangers, ThePrimaryHangsUpOnWhatIsNotAStandby) {
+    {
+        net::Socket socket = dial();
+        const std::array<std::byte, 16> junk{std::byte{0xFF}, std::byte{0xFF}, std::byte{0xFF},
+                                             std::byte{0xFF}, std::byte{0xFF}};
+        ASSERT_EQ(socket.send(junk).status, Status::Ok);
+        EXPECT_TRUE(hung_up(socket)) << "bytes that are no message";
+    }
+    {
+        net::Socket socket = dial();
+        Hello hello;
+        hello.magic = 0x12345678;
+        send(socket, hello);
+        EXPECT_TRUE(hung_up(socket)) << "some other protocol";
+    }
+    {
+        net::Socket socket = dial();
+        send(socket, Ack{});
+        EXPECT_TRUE(hung_up(socket)) << "an ack before a greeting";
+    }
+    EXPECT_EQ(primary_.sender->stats().protocol_errors, 3U);
+    EXPECT_FALSE(primary_.sender->following());
+}
+
+TEST_F(ReplicationStrangers, ThePrimarySaysWhyBeforeItHangsUp) {
+    primary_.trade(50);
+    const auto verdict_for = [this](auto&& change) {
+        net::Socket socket = dial();
+        Hello hello;
+        Position position;
+        position.shard = 2;
+        change(hello, position);
+        send(socket, hello);
+        send(socket, position);
+        Verdict verdict = Verdict::Go;
+        std::array<std::byte, 8192> buffer{};
+        std::size_t have = 0;
+        const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (std::chrono::steady_clock::now() < give_up) {
+            static_cast<void>(primary_.sender->poll());
+            const net::IoResult result = socket.receive(std::span{buffer}.subspan(have));
+            if (result.status == Status::Ok) {
+                have += result.bytes;
+            } else if (result.status != Status::WouldBlock) {
+                break;
+            }
+        }
+        // Whatever came, the verdict is the last sixteen bytes of it.
+        VerdictMessage message;
+        if (have >= sizeof(message)) {
+            std::memcpy(&message, buffer.data() + have - sizeof(message), sizeof(message));
+            verdict = message.verdict;
+        }
+        return verdict;
+    };
+    EXPECT_EQ(verdict_for([](Hello& hello, Position&) { hello.version = 9; }),
+              Verdict::BadVersion);
+    EXPECT_EQ(verdict_for([](Hello&, Position& position) { position.shard = 9; }),
+              Verdict::UnknownShard);
+    EXPECT_EQ(verdict_for([](Hello&, Position& position) { position.records = 1'000'000; }),
+              Verdict::Ahead);
+    EXPECT_EQ(verdict_for([](Hello&, Position& position) {
+                  position.records = 3;
+                  position.last_checksum = 0xDEADBEEF;
+              }),
+              Verdict::Diverged);
+    EXPECT_FALSE(primary_.sender->following());
+}
+
+TEST_F(ReplicationStrangers, AnAckForMoreThanWasSentEndsTheLink) {
+    primary_.trade(50);
+    net::Socket socket = dial();
+    attach(socket);
+    Ack ack;
+    ack.shard = 2;
+    ack.written = 1'000'000;
+    ack.synced = 1'000'000;
+    send(socket, ack);
+    EXPECT_TRUE(hung_up(socket));
+    EXPECT_FALSE(primary_.sender->following());
+    EXPECT_EQ(primary_.sender->stats().protocol_errors, 1U);
+}
+
+TEST_F(ReplicationStrangers, AnAckThatGoesBackwardsEndsTheLink) {
+    primary_.trade(200);
+    net::Socket socket = dial();
+    attach(socket);
+    for (int i = 0; i < 50; ++i) {
+        static_cast<void>(primary_.sender->poll());
+    }
+    Ack ack;
+    ack.shard = 2;
+    ack.written = 5;
+    ack.synced = 5;
+    send(socket, ack);
+    for (int i = 0; i < 50; ++i) {
+        static_cast<void>(primary_.sender->poll());
+    }
+    ASSERT_EQ(primary_.sender->standby_synced(0), 5U);
+    ack.written = 4;
+    ack.synced = 4;
+    send(socket, ack);
+    EXPECT_TRUE(hung_up(socket));
+}
+
+// A socket that speaks for a primary, badly.
+class ReplicationImpostor : public ReplicationTest {
+protected:
+    void SetUp() override {
+        ReplicationTest::SetUp();
+        ASSERT_EQ(net::tcp_listen({net::kLoopback, 0}, listener_), Status::Ok);
+        ASSERT_EQ(listener_.local_endpoint(impostor_), Status::Ok);
+        primary_.trade(40);
+        // A real header and real records to misuse.
+        const Bytes real = file_bytes(primary_.file(0));
+        std::memcpy(&header_, real.data(), sizeof(header_));
+        for (std::size_t i = 0; i < 3; ++i) {
+            std::memcpy(&records_[i],
+                        real.data() + sizeof(header_) + i * sizeof(journal::Record),
+                        sizeof(journal::Record));
+        }
+    }
+
+    // Take the standby's connection and greet it as a primary with one
+    // shard would. Leaves it expecting records.
+    void lead_on(Receiver& receiver) {
+        for (int i = 0; i < 2000 && !link_.valid(); ++i) {
+            static_cast<void>(receiver.poll());
+            net::Endpoint peer;
+            static_cast<void>(net::tcp_accept(listener_, link_, peer));
+        }
+        ASSERT_TRUE(link_.valid());
+        Bytes layout(sizeof(Layout) + sizeof(header_));
+        Layout head;
+        head.shards = 1;
+        head.head.length = static_cast<std::uint32_t>(layout.size());
+        std::memcpy(layout.data(), &head, sizeof(head));
+        std::memcpy(layout.data() + sizeof(head), &header_, sizeof(header_));
+        say(layout);
+        say(VerdictMessage{});
+        for (int i = 0; i < 2000 && !receiver.following(); ++i) {
+            static_cast<void>(receiver.poll());
+        }
+        ASSERT_TRUE(receiver.following());
+    }
+    void say(const Bytes& bytes) {
+        ASSERT_EQ(link_.send({reinterpret_cast<const std::byte*>(bytes.data()), bytes.size()}).bytes,
+                  bytes.size());
+    }
+    template <typename T>
+    void say(const T& message) {
+        Bytes bytes(sizeof(T));
+        std::memcpy(bytes.data(), &message, sizeof(T));
+        say(bytes);
+    }
+    void say_records(std::uint64_t first, const std::vector<journal::Record>& records) {
+        Data data;
+        data.shard = header_.shard;
+        data.count = static_cast<std::uint32_t>(records.size());
+        data.first_sequence = first;
+        Bytes bytes(sizeof(Data) + records.size() * sizeof(journal::Record));
+        data.head.length = static_cast<std::uint32_t>(bytes.size());
+        std::memcpy(bytes.data(), &data, sizeof(data));
+        std::memcpy(bytes.data() + sizeof(data), records.data(),
+                    records.size() * sizeof(journal::Record));
+        say(bytes);
+    }
+    void settle(Receiver& receiver) {
+        for (int i = 0; i < 500; ++i) {
+            static_cast<void>(receiver.poll());
+        }
+    }
+
+    net::Socket listener_;
+    net::Socket link_;
+    net::Endpoint impostor_{};
+    journal::FileHeader header_{};
+    std::array<journal::Record, 3> records_{};
+};
+
+TEST_F(ReplicationImpostor, GoodRecordsAreWrittenAndBadOnesAreNot) {
+    const auto receiver = standby(impostor_);
+    lead_on(*receiver);
+    say_records(1, {records_[0], records_[1]});
+    settle(*receiver);
+    ASSERT_EQ(receiver->written(0), 2U);
+    const Bytes good = file_bytes(standby_file(0));
+    ASSERT_EQ(good.size(), sizeof(header_) + 2 * sizeof(journal::Record));
+
+    // A record whose bytes are not the ones that were written.
+    journal::Record damaged = records_[2];
+    damaged.qty += 1;
+    say_records(3, {damaged});
+    settle(*receiver);
+    EXPECT_FALSE(receiver->following()) << "it went on listening to a primary that sent damage";
+    EXPECT_EQ(receiver->written(0), 2U);
+    EXPECT_EQ(file_bytes(standby_file(0)), good);
+    EXPECT_GE(receiver->stats().failures, 1U);
+}
+
+TEST_F(ReplicationImpostor, RecordsOutOfTurnAreNotWritten) {
+    const auto receiver = standby(impostor_);
+    lead_on(*receiver);
+    say_records(1, {records_[0]});
+    settle(*receiver);
+    const Bytes good = file_bytes(standby_file(0));
+
+    say_records(3, {records_[2]});  // record 2 never came
+    settle(*receiver);
+    EXPECT_FALSE(receiver->following());
+    EXPECT_EQ(file_bytes(standby_file(0)), good);
+}
+
+TEST_F(ReplicationImpostor, ARecordSentUnderAnotherNumberIsNotWritten) {
+    const auto receiver = standby(impostor_);
+    lead_on(*receiver);
+    say_records(1, {records_[1]});  // a true record, and it is record 2
+    settle(*receiver);
+    EXPECT_FALSE(receiver->following());
+    EXPECT_EQ(receiver->written(0), 0U);
+}
+
+TEST_F(ReplicationImpostor, AnythingElseEndsTheLinkAndTheStandbyTriesAgain) {
+    const auto receiver = standby(impostor_);
+    lead_on(*receiver);
+    say(Ack{});  // what a standby says, not a primary
+    settle(*receiver);
+    EXPECT_FALSE(receiver->following());
+    EXPECT_FALSE(receiver->refused());
+    EXPECT_EQ(receiver->stats().failures, 1U);
+}
+
+// ---- the two ends, each as it starts ----
+
+TEST(ReplicationConfig, ASenderRejectsWhatItCannotWorkWith) {
+    test::TempDir dir;
+    Primary primary;
+    ASSERT_EQ(primary.start(dir.path()), Status::Ok);
+    const auto init_with = [&primary, &dir](auto&& change) {
+        SenderConfig config;
+        config.listen = {net::kLoopback, 0};
+        config.directory = dir.path();
+        config.shards = primary.ids;
+        config.recorder = primary.recorder.get();
+        change(config);
+        return std::make_unique<Sender>()->init(config);
+    };
+    const std::array<core::ShardId, 1> one{core::ShardId{2}};
+    const std::array<core::ShardId, 2> others{core::ShardId{2}, core::ShardId{9}};
+    EXPECT_EQ(init_with([](SenderConfig&) {}), Status::Ok);
+    EXPECT_EQ(init_with([](SenderConfig& c) { c.recorder = nullptr; }), Status::InvalidArgument);
+    EXPECT_EQ(init_with([](SenderConfig& c) { c.shards = {}; }), Status::InvalidArgument);
+    EXPECT_EQ(init_with([&](SenderConfig& c) { c.shards = one; }), Status::InvalidArgument)
+        << "not the recorder's shards";
+    EXPECT_NE(init_with([&](SenderConfig& c) { c.shards = others; }), Status::Ok)
+        << "a shard with no journal";
+    EXPECT_NE(init_with([](SenderConfig& c) { c.directory = "/no/such/place"; }), Status::Ok);
+    EXPECT_EQ(init_with([](SenderConfig& c) { c.timeout = c.heartbeat; }), Status::InvalidArgument);
+    EXPECT_EQ(init_with([](SenderConfig& c) { c.heartbeat = core::Nanos{0}; }),
+              Status::InvalidArgument);
+}
+
+TEST(ReplicationConfig, AReceiverRejectsWhatItCannotWorkWith) {
+    test::TempDir dir;
+    const auto init_with = [&dir](auto&& change) {
+        ReceiverConfig config;
+        config.primary = {net::kLoopback, 9};
+        config.directory = dir.path();
+        change(config);
+        return std::make_unique<Receiver>()->init(config);
+    };
+    EXPECT_EQ(init_with([](ReceiverConfig&) {}), Status::Ok);
+    EXPECT_EQ(init_with([](ReceiverConfig& c) { c.primary.port = 0; }), Status::InvalidArgument);
+    EXPECT_EQ(init_with([](ReceiverConfig& c) { c.directory = {}; }), Status::InvalidArgument);
+    EXPECT_EQ(init_with([](ReceiverConfig& c) { c.directory = "/no/such/place"; }),
+              Status::NotFound);
+    EXPECT_EQ(init_with([](ReceiverConfig& c) { c.retry = core::Nanos{0}; }),
+              Status::InvalidArgument);
+    EXPECT_EQ(init_with([](ReceiverConfig& c) { c.timeout = c.heartbeat; }),
+              Status::InvalidArgument);
+}
+
+TEST(ReplicationLink, AMessageIsCutOutOnlyWhenAllOfItIsThere) {
+    Ack ack;
+    ack.written = 7;
+    std::array<std::byte, 64> bytes{};
+    std::memcpy(bytes.data(), &ack, sizeof(ack));
+    EXPECT_EQ(next_frame(std::span{bytes}.first(4)).state, Frame::State::Partial);
+    EXPECT_EQ(next_frame(std::span{bytes}.first(sizeof(ack) - 1)).state, Frame::State::Partial);
+    const Frame whole = next_frame(bytes);
+    ASSERT_EQ(whole.state, Frame::State::Whole);
+    EXPECT_EQ(whole.bytes.size(), sizeof(ack));
+    Ack back;
+    ASSERT_TRUE(unpack(whole, back));
+    EXPECT_EQ(back.written, 7U);
+    Data too_long;
+    EXPECT_FALSE(unpack(whole, too_long) && sizeof(Data) > sizeof(Ack));
+
+    Head head;
+    head.length = 4;  // shorter than itself
+    std::memcpy(bytes.data(), &head, sizeof(head));
+    EXPECT_EQ(next_frame(bytes).state, Frame::State::Bad);
+    head.length = static_cast<std::uint32_t>(kMaxMessageBytes + 1);
+    std::memcpy(bytes.data(), &head, sizeof(head));
+    EXPECT_EQ(next_frame(bytes).state, Frame::State::Bad);
+    head.length = 8;
+    head.type = static_cast<Type>(0);
+    std::memcpy(bytes.data(), &head, sizeof(head));
+    EXPECT_EQ(next_frame(bytes).state, Frame::State::Bad);
+    head.type = static_cast<Type>(8);
+    std::memcpy(bytes.data(), &head, sizeof(head));
+    EXPECT_EQ(next_frame(bytes).state, Frame::State::Bad);
+}
+
+TEST(ReplicationLink, VerdictsHaveNames) {
+    EXPECT_EQ(to_string(Verdict::Go), "Go");
+    EXPECT_EQ(to_string(Verdict::BadVersion), "BadVersion");
+    EXPECT_EQ(to_string(Verdict::Diverged), "Diverged");
+    EXPECT_EQ(to_string(Verdict::Ahead), "Ahead");
+    EXPECT_EQ(to_string(Verdict::UnknownShard), "UnknownShard");
+    EXPECT_EQ(to_string(static_cast<Verdict>(77)), "Unknown");
+}
+
+}  // namespace
+}  // namespace planck::replication
