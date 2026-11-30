@@ -22,6 +22,7 @@
 #include "support/fixtures.hpp"
 #include "support/shard_harness.hpp"
 #include "support/temp_dir.hpp"
+#include <thread>
 
 namespace planck::replication {
 namespace {
