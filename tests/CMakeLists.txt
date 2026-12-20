@@ -1,7 +1,9 @@
 # Use an installed GoogleTest if there is one, otherwise fetch a pinned release.
 find_package(GTest 1.14 QUIET)
+
 if(NOT GTest_FOUND)
     include(FetchContent)
+
     FetchContent_Declare(
         googletest
         GIT_REPOSITORY https://github.com/google/googletest.git
@@ -9,23 +11,42 @@ if(NOT GTest_FOUND)
         GIT_SHALLOW    TRUE
         SYSTEM
     )
+
     set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
     set(BUILD_GMOCK OFF CACHE BOOL "" FORCE)
+
     FetchContent_MakeAvailable(googletest)
 endif()
+
 include(GoogleTest)
 
 # planck_add_test(<name> LABEL <label> SOURCES <files...>)
 # Builds one test executable and registers each of its cases with CTest.
 function(planck_add_test name)
     cmake_parse_arguments(ARG "" "LABEL" "SOURCES" ${ARGN})
+
     add_executable(${name} ${ARG_SOURCES})
-    target_include_directories(${name} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
-    target_link_libraries(${name} PRIVATE planck::gateway planck::feed planck::journal
-                                          planck::recovery planck::replication
-                                          GTest::gtest_main)
+
+    target_include_directories(${name} PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}
+    )
+
+    target_link_libraries(${name} PRIVATE
+        planck::gateway
+        planck::feed
+        planck::journal
+        planck::recovery
+        planck::replication
+        GTest::gtest_main
+    )
+
     # A test that hangs is a failed test. Without a timeout CTest waits 25 minutes.
-    gtest_discover_tests(${name} PROPERTIES LABELS ${ARG_LABEL} TIMEOUT 120 DISCOVERY_TIMEOUT 60)
+    gtest_discover_tests(${name}
+        PROPERTIES
+            LABELS ${ARG_LABEL}
+            TIMEOUT 120
+            DISCOVERY_TIMEOUT 60
+    )
 endfunction()
 
 # Fast, deterministic checks of one module at a time.
@@ -47,12 +68,37 @@ planck_add_test(planck_unit_tests LABEL unit SOURCES
     unit/journal_test.cpp
 )
 
-# The wire format as files, shared with rust/planck-wire. See
-# unit/wire_fixture_test.cpp.
+# The wire format as files, shared with rust/planck-wire.
+# See unit/wire_fixture_test.cpp.
 target_compile_definitions(planck_unit_tests PRIVATE
-    PLANCK_WIRE_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/wire/v4")
+    PLANCK_WIRE_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/wire/v4"
+)
 
-# Randomized checks against an independent model. Scale with PLANCK_TEST_SCALE.
+# Startup identity tests also run directly without GoogleTest.
+add_executable(planck_identity_tests
+    unit/identity_test.cpp
+)
+
+target_include_directories(planck_identity_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+)
+
+target_link_libraries(planck_identity_tests PRIVATE
+    planck::journal
+)
+
+add_test(
+    NAME venue_identity
+    COMMAND planck_identity_tests
+)
+
+set_tests_properties(venue_identity PROPERTIES
+    LABELS unit
+    TIMEOUT 30
+)
+
+# Randomized checks against an independent model.
+# Scale with PLANCK_TEST_SCALE.
 planck_add_test(planck_property_tests LABEL property SOURCES
     property/book_differential_test.cpp
     property/shard_audit_test.cpp
@@ -77,24 +123,49 @@ if(TARGET planckd)
     planck_add_test(planck_apps_tests LABEL unit SOURCES
         unit/apps_support_test.cpp
     )
-    target_link_libraries(planck_apps_tests PRIVATE planck_apps_support)
+
+    target_link_libraries(planck_apps_tests PRIVATE
+        planck_apps_support
+    )
 
     # The programs themselves, run as separate processes against each other.
-    add_test(NAME apps_smoke
-             COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/e2e/apps_smoke.sh $<TARGET_FILE_DIR:planckd>)
-    set_tests_properties(apps_smoke PROPERTIES LABELS e2e TIMEOUT 120)
+    add_test(
+        NAME apps_smoke
+        COMMAND bash
+            ${CMAKE_CURRENT_SOURCE_DIR}/e2e/apps_smoke.sh
+            $<TARGET_FILE_DIR:planckd>
+    )
+
+    set_tests_properties(apps_smoke PROPERTIES
+        LABELS e2e
+        TIMEOUT 120
+    )
 
     # A venue, its standby, and a promotion, as separate processes.
-    add_test(NAME replication_smoke
-             COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/e2e/replication_smoke.sh
-                     $<TARGET_FILE_DIR:planckd>)
-    set_tests_properties(replication_smoke PROPERTIES LABELS e2e TIMEOUT 120)
+    add_test(
+        NAME replication_smoke
+        COMMAND bash
+            ${CMAKE_CURRENT_SOURCE_DIR}/e2e/replication_smoke.sh
+            $<TARGET_FILE_DIR:planckd>
+    )
+
+    set_tests_properties(replication_smoke PROPERTIES
+        LABELS e2e
+        TIMEOUT 120
+    )
 
     # A venue whose answers wait for its standby, as separate processes.
-    add_test(NAME standby_wait_smoke
-             COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/e2e/standby_wait_smoke.sh
-                     $<TARGET_FILE_DIR:planckd>)
-    set_tests_properties(standby_wait_smoke PROPERTIES LABELS e2e TIMEOUT 120)
+    add_test(
+        NAME standby_wait_smoke
+        COMMAND bash
+            ${CMAKE_CURRENT_SOURCE_DIR}/e2e/standby_wait_smoke.sh
+            $<TARGET_FILE_DIR:planckd>
+    )
+
+    set_tests_properties(standby_wait_smoke PROPERTIES
+        LABELS e2e
+        TIMEOUT 120
+    )
 endif()
 
 if(TARGET planck-bench)
@@ -102,13 +173,25 @@ if(TARGET planck-bench)
     planck_add_test(planck_bench_tests LABEL unit SOURCES
         unit/bench_test.cpp
     )
-    target_link_libraries(planck_bench_tests PRIVATE planck_bench_support)
 
-    # The benchmark programs end to end. Checks that they run, not how fast.
-    add_test(NAME bench_smoke
-             COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/e2e/bench_smoke.sh
-                     $<TARGET_FILE_DIR:planckd> $<TARGET_FILE_DIR:planck-bench>)
-    set_tests_properties(bench_smoke PROPERTIES LABELS e2e TIMEOUT 120)
+    target_link_libraries(planck_bench_tests PRIVATE
+        planck_bench_support
+    )
+
+    # The benchmark programs end to end.
+    # Checks that they run, not how fast.
+    add_test(
+        NAME bench_smoke
+        COMMAND bash
+            ${CMAKE_CURRENT_SOURCE_DIR}/e2e/bench_smoke.sh
+            $<TARGET_FILE_DIR:planckd>
+            $<TARGET_FILE_DIR:planck-bench>
+    )
+
+    set_tests_properties(bench_smoke PROPERTIES
+        LABELS e2e
+        TIMEOUT 120
+    )
 endif()
 
 if(TARGET planck_capi)
@@ -116,31 +199,63 @@ if(TARGET planck_capi)
     planck_add_test(planck_capi_tests LABEL capi SOURCES
         unit/capi_test.cpp
     )
-    target_link_libraries(planck_capi_tests PRIVATE planck::capi)
+
+    target_link_libraries(planck_capi_tests PRIVATE
+        planck::capi
+    )
 endif()
 
 # The scripts around the build, and the house rules no compiler checks.
-add_test(NAME scripts_smoke
-         COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/e2e/scripts_smoke.sh ${PROJECT_SOURCE_DIR})
-set_tests_properties(scripts_smoke PROPERTIES LABELS tools TIMEOUT 60)
+add_test(
+    NAME scripts_smoke
+    COMMAND bash
+        ${CMAKE_CURRENT_SOURCE_DIR}/e2e/scripts_smoke.sh
+        ${PROJECT_SOURCE_DIR}
+)
+
+set_tests_properties(scripts_smoke PROPERTIES
+    LABELS tools
+    TIMEOUT 60
+)
 
 find_package(Python3 QUIET COMPONENTS Interpreter)
+
 if(Python3_FOUND)
-    add_test(NAME style
-             COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tools/check_style.py
-                     ${PROJECT_SOURCE_DIR})
-    add_test(NAME tools_selftest
-             COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tools/tests/test_tools.py)
-    set_tests_properties(style tools_selftest PROPERTIES LABELS tools TIMEOUT 60)
+    add_test(
+        NAME style
+        COMMAND ${Python3_EXECUTABLE}
+            ${PROJECT_SOURCE_DIR}/tools/check_style.py
+            ${PROJECT_SOURCE_DIR}
+    )
+
+    add_test(
+        NAME tools_selftest
+        COMMAND ${Python3_EXECUTABLE}
+            ${PROJECT_SOURCE_DIR}/tools/tests/test_tools.py
+    )
+
+    set_tests_properties(style tools_selftest PROPERTIES
+        LABELS tools
+        TIMEOUT 60
+    )
 endif()
 
 # The Rust codec for the wire protocol, checked against the same fixture
 # files as unit/wire_fixture_test.cpp. Skipped where there is no cargo.
 find_program(CARGO_EXECUTABLE cargo)
+
 if(CARGO_EXECUTABLE)
-    add_test(NAME rust_wire
-             COMMAND ${CARGO_EXECUTABLE} test --quiet
-                     --manifest-path ${PROJECT_SOURCE_DIR}/rust/planck-wire/Cargo.toml
-                     --target-dir ${PROJECT_BINARY_DIR}/rust-target)
-    set_tests_properties(rust_wire PROPERTIES LABELS rust TIMEOUT 600)
+    add_test(
+        NAME rust_wire
+        COMMAND ${CARGO_EXECUTABLE} test --quiet
+            --manifest-path
+                ${PROJECT_SOURCE_DIR}/rust/planck-wire/Cargo.toml
+            --target-dir
+                ${PROJECT_BINARY_DIR}/rust-target
+    )
+
+    set_tests_properties(rust_wire PROPERTIES
+        LABELS rust
+        TIMEOUT 600
+    )
 endif()
