@@ -4,7 +4,7 @@
   "configurePresets": [
     {"name": "base", "hidden": true, "generator": "Ninja", "binaryDir": "${sourceDir}/build/${presetName}"},
     {"name": "gcc", "hidden": true,
-     "cacheVariables": {"CMAKE_C_COMPILER": "gcc", "CMAKE_CXX_COMPILER": "g++"}},
+     "cacheVariables": {"CMAKE_C_COMPILER": "gcc-16", "CMAKE_CXX_COMPILER": "g++-16"}},
     {"name": "clang", "hidden": true,
      "cacheVariables": {"CMAKE_C_COMPILER": "clang", "CMAKE_CXX_COMPILER": "clang++"}},
     {"name": "release", "hidden": true,

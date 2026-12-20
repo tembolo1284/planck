@@ -671,35 +671,71 @@ void journal_main(Venue& venue, const Options& options) noexcept {
 // spins.
 void replication_main(Venue& venue, const Options& options) noexcept {
     ReplicationRuntime& runtime = venue.replication;
+
     std::array<core::ShardId, core::kMaxShards> ids{};
-    for (std::uint32_t i = 0; i < options.shards; ++i) {
+    const std::size_t shard_count = options.shards;
+
+    if (shard_count == 0 || shard_count > ids.size()) {
+        fail(runtime.life, Status::InvalidArgument);
+        return;
+    }
+
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        if (i == shard_count) {
+            break;
+        }
+
         ids[i] = venue.shards[i].shard.id();
     }
+
     planck::replication::SenderConfig config;
     config.listen = options.replicate;
     config.directory = options.journal;
-    config.shards = std::span<const core::ShardId>{ids.data(), options.shards};
+    config.shards =
+        std::span<const core::ShardId>{ids.data(), shard_count};
     config.recorder = &venue.journal.recorder;
+
     std::array<engine::Shard*, core::kMaxShards> shards{};
+
     if (options.waiting_for_standby()) {
-        for (std::uint32_t i = 0; i < options.shards; ++i) {
+        for (std::size_t i = 0; i < shards.size(); ++i) {
+            if (i == shard_count) {
+                break;
+            }
+
             shards[i] = &venue.shards[i].shard;
         }
+
         config.wait_for = options.wait_for_standby;
-        config.commit = std::span<engine::Shard* const>{shards.data(), options.shards};
-        config.patience = core::Nanos{std::uint64_t{options.standby_patience_ms} * 1'000'000};
+        config.commit = std::span<engine::Shard* const>{
+            shards.data(), shard_count
+        };
+        config.patience = core::Nanos{
+            std::uint64_t{options.standby_patience_ms} * 1'000'000
+        };
     }
+
     Status status = runtime.sender.init(config);
+
     if (ok(status)) {
         status = runtime.sender.local_endpoint(runtime.endpoint);
     }
+
     if (!ok(status)) {
         fail(runtime.life, status);
         return;
     }
+
     runtime.life.state.store(State::Running);
-    drive(runtime, venue.stop_io, (options.idle == Idle::Spin) ? Idle::Yield : options.idle,
-          [&runtime]() noexcept { return runtime.sender.poll(); });
+
+    drive(
+        runtime,
+        venue.stop_io,
+        (options.idle == Idle::Spin) ? Idle::Yield : options.idle,
+        [&runtime]() noexcept {
+            return runtime.sender.poll();
+        }
+    );
 }
 
 // Wait for a thread to finish starting. False if it failed.
