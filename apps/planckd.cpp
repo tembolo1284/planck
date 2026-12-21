@@ -28,6 +28,7 @@
 #include "planck/sys/cpu.hpp"
 #include "planck/sys/memory.hpp"
 #include "support.hpp"
+#include "venue_identity.hpp"
 
 namespace {
 
@@ -76,6 +77,7 @@ constexpr char kUsage[] =
     "                             Without this anyone may, as any client id.\n"
     "  --journal DIRECTORY        record every command here, and rebuild the books from\n"
     "                             it at startup. Without this a restart starts empty.\n"
+    "  --identity legacy|create|resume  managed modes need --durable; no replication\n"
     "  --heartbeat MS             send a heartbeat to a client that has been sent\n"
     "                             nothing for this long. 0 never does.     (1000)\n"
     "  --idle-timeout MS          end a connection that nothing has been heard on\n"
@@ -131,6 +133,8 @@ struct Options {
     bool pin = false;
     // Empty means no journal.
     std::string_view journal{};
+    journal::IdentityMode identity_mode = journal::IdentityMode::Legacy;
+    std::uint64_t identity_epoch = 0;
     static constexpr std::uint32_t kNotGiven = 0xFFFF'FFFF;
     std::uint32_t journal_sync_ms = kNotGiven;
     bool durable = false;
@@ -535,6 +539,7 @@ void shard_main(Venue& venue, const Options& options, std::size_t index,
 void gateway_main(Venue& venue, const Options& options) noexcept {
     GatewayRuntime& runtime = venue.gateway;
     gateway::GatewayConfig config;
+    config.epoch = options.identity_epoch;
     config.listen = options.listen;
     config.credentials = options.restricted() ? &venue.credentials : nullptr;
     config.heartbeat_interval_ms = options.heartbeat_ms;
@@ -898,6 +903,7 @@ void print_stats(const Venue& venue, std::uint32_t shards) noexcept {
     }
     options.stop_on_journal_failure = (on_failure == "stop");
     if (!args.text("--huge", huge) || !args.text("--idle", idle) || !args.text("--cpus", cpus) ||
+        !apps::parse_identity_mode(args, options.identity_mode) ||
         !args.text("--journal", options.journal) || !args.text("--clients", options.clients) ||
         !args.number<std::uint32_t>("--journal-sync", options.journal_sync_ms, 0, 60'000) ||
         !args.number<std::uint32_t>("--heartbeat", options.heartbeat_ms, 0, 60'000) ||
@@ -917,6 +923,10 @@ void print_stats(const Venue& venue, std::uint32_t shards) noexcept {
     }
     if (options.retain_reports == 0) {
         options.retain_sessions = 0;
+    }
+    if (!apps::valid_identity_options(options.identity_mode, options.journaling(),
+                                      options.durable, options.replicating())) {
+        return false;
     }
     if (options.replicating() && !options.journaling()) {
         std::fprintf(stderr, "planckd: --replicate needs --journal: the journal is what a "
@@ -1165,6 +1175,10 @@ void shut_down(Venue& venue, std::uint32_t shards) noexcept {
         if (!started(venue.journal.life, "the journal recorder")) {
             return false;
         }
+    }
+    if (options.identity_mode != journal::IdentityMode::Legacy &&
+        !apps::sync_journal_directory(options.journal.data())) {
+        return false;
     }
     // The journal files exist now, and the recorder says how far each goes.
     if (options.replicating()) {
@@ -1462,7 +1476,7 @@ void leave_regardless(int) noexcept {
     ::_exit(1);
 }
 
-int run(const Options& options) noexcept {
+int run(Options options) noexcept {
     const std::atomic<bool>& stop = apps::stop_on_signal();
     if (options.lock_memory) {
         if (const Status status = sys::lock_all_memory(); !ok(status)) {
@@ -1473,13 +1487,14 @@ int run(const Options& options) noexcept {
         }
     }
 
+    // Held until all venue threads and their journal writers are gone.
+    journal::IdentityStore identity;
     if (options.journaling()) {
-        // The string came from argv, so it ends in a terminator.
-        if (::mkdir(options.journal.data(), 0755) != 0 && errno != EEXIST) {
-            std::fprintf(stderr, "planckd: cannot create the journal directory %s\n",
-                         options.journal.data());
+        if (!apps::open_journal("planckd", options.journal.data(), options.identity_mode,
+                                options.shards, identity)) {
             return 1;
         }
+        options.identity_epoch = identity.identity().epoch;
     }
 
     // Too big for the stack, and it must never move.
@@ -1494,6 +1509,7 @@ int run(const Options& options) noexcept {
         shut_down(*venue, options.shards);
         return 1;
     }
+    apps::print_identity(identity.identity());
     print_banner(*venue, options);
 
     const timespec tick{.tv_sec = 0, .tv_nsec = 100'000'000};

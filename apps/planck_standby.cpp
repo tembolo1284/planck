@@ -17,6 +17,7 @@
 #include "planck/replication/receiver.hpp"
 #include "planck/sys/clock.hpp"
 #include "support.hpp"
+#include "venue_identity.hpp"
 
 namespace {
 
@@ -87,10 +88,9 @@ void report(const replication::Receiver& receiver, const char* what) noexcept {
 
 int run(net::Endpoint primary, std::string_view directory, std::uint32_t sync_ms,
         std::uint32_t stats_seconds) noexcept {
-    // The string came from argv, so it ends in a terminator.
-    if (::mkdir(directory.data(), 0755) != 0 && errno != EEXIST) {
-        std::fprintf(stderr, "planck-standby: cannot create the journal directory %s\n",
-                     directory.data());
+    planck::journal::IdentityStore ownership;
+    if (!apps::open_journal("planck-standby", directory.data(),
+                            planck::journal::IdentityMode::Legacy, 0, ownership)) {
         return 1;
     }
     replication::ReceiverConfig config;

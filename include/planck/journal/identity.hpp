@@ -23,16 +23,16 @@ struct RunIdentity {
     HistoryId history{};
     std::uint64_t generation = 0;
 
-    // Opaque 64-bit token for a future v4 gateway integration. Unlike the
-    // generation counter, it is not scoped to a particular history.
+    // Opaque 64-bit token used by the v4 order-entry gateway.
     std::uint64_t epoch = 0;
 
     constexpr bool operator==(const RunIdentity&) const noexcept = default;
 };
 
 enum class IdentityMode : std::uint8_t {
-    CreateNew,       // only an empty, dedicated directory
-    ResumeExisting,  // never invent a history when metadata is missing
+    CreateNew,
+    ResumeExisting,
+    Legacy,
 };
 
 inline constexpr char kIdentityFile[] = "venue.identity";
@@ -40,12 +40,16 @@ inline constexpr char kIdentityLock[] = "venue.identity.lock";
 inline constexpr char kIdentityTemp[] = "venue.identity.tmp";
 
 // Startup-only metadata, not a command journal and not a wire format.
+//
 // The directory must already exist on durable local storage and must not
 // be renamed, restored or modified by another program while held.
+//
 // begin() commits the next generation before returning Ok and holds an
-// exclusive advisory lock until close() or process exit. Failed begin()
-// publishes no RunIdentity; a failed sync may still have consumed a
-// generation. Never retry an uncertain creation as a different history.
+// exclusive advisory lock until close() or process exit. Legacy mode
+// takes that same lock without publishing an identity.
+//
+// Failed begin() publishes no RunIdentity to the caller; a failed sync
+// may still have consumed a generation.
 //
 // This is local directory ownership, NOT cross-host fencing. Copying or
 // restoring an old identity file does not establish an exclusive primary
@@ -54,7 +58,10 @@ inline constexpr char kIdentityTemp[] = "venue.identity.tmp";
 class IdentityStore {
 public:
     IdentityStore() noexcept = default;
-    ~IdentityStore() noexcept { close(); }
+
+    ~IdentityStore() noexcept {
+        close();
+    }
 
     IdentityStore(const IdentityStore&) = delete;
     IdentityStore& operator=(const IdentityStore&) = delete;
@@ -70,7 +77,7 @@ public:
         return lock_fd_ >= 0;
     }
 
-    // Zero identity until begin() succeeds, and again after close().
+    // Zero before begin(), in Legacy mode, and after close().
     [[nodiscard]] RunIdentity identity() const noexcept {
         return identity_;
     }

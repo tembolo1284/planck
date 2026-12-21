@@ -1,0 +1,177 @@
+# Managed venue identity
+
+Planck has an opt-in startup mode for journaled paper venues. It assigns a
+128-bit history ID, a monotonically increasing generation within that
+history, and a nonzero random 64-bit order-entry epoch for each startup.
+
+The durable identity record is not part of journal v3 or wire v4.
+
+## Start a new history
+
+Use a dedicated, empty directory on local durable storage. Create it before
+launch, and make the parent directory entry durable (for example, on Linux,
+with sync -f on the directory).
+
+Never reuse an existing legacy journal.
+
+```bash
+mkdir -p state/paper-01
+
+sync -f state/paper-01
+
+build/gcc-release/apps/planckd \
+    --listen 127.0.0.1:9000 \
+    --feed 127.0.0.1:30001 \
+    --retransmit 127.0.0.1:30000 \
+    --huge off \
+    --journal state/paper-01 \
+    --durable \
+    --identity create
+```
+
+After startup the log contains one line of the form:
+
+```text
+identity history=<32 hex digits> generation=1 epoch=<unsigned decimal>
+```
+
+Use SIGTERM for orderly shutdown.
+
+## Resume an existing history
+
+Restart with exactly the same journal and shard, symbol and price
+settings, changing only create to resume.
+
+```bash
+build/gcc-release/apps/planckd \
+    --listen 127.0.0.1:9000 \
+    --feed 127.0.0.1:30001 \
+    --retransmit 127.0.0.1:30000 \
+    --huge off \
+    --journal state/paper-01 \
+    --durable \
+    --identity resume
+```
+
+The history stays constant.
+
+Generation increases and the gateway advertises the newly committed
+epoch through its existing v4 login response.
+
+Clients must treat report positions as epoch-scoped.
+
+Generation gaps are allowed: a failed startup may already have
+committed its new identity.
+
+## Ownership and refusal
+
+Both updated journal-writing executables acquire the same nonblocking
+advisory directory lock, even in the default legacy mode.
+
+They hold it through recorder or receiver shutdown.
+
+Legacy mode refuses managed directories and unfinished identity
+publications.
+
+Do not:
+
+- Delete or replace the lock file.
+- Use directory symlinks.
+- Rename an active journal directory.
+- Run older executables against a managed directory.
+- Run external journal writers against a managed directory.
+
+The lock provides local, cooperative ownership.
+
+It does not provide cross-host fencing.
+
+## Replication compatibility
+
+Managed mode requires --durable and currently refuses --replicate.
+
+Identity metadata is not carried by the old replication protocol.
+
+The recorder's new directory entries are synced before order entry
+starts.
+
+Existing legacy replication and promotion continue to work between
+updated binaries without managed identity.
+
+## Resume validation
+
+Resume requires all expected shard files to exist.
+
+It rejects unexpected canonical shard files, symlinks and short headers.
+
+The normal replay implementation checks configuration and journal
+records.
+
+A failed first startup may have created identity metadata but not all
+shard files. Resume then refuses the incomplete directory.
+
+Preserve it and investigate rather than deleting files.
+
+## Limitations
+
+This is not journal-content authentication.
+
+An operator restoring or substituting older valid files can still
+create an inconsistent history.
+
+Do not manually restore, clone, truncate or adopt managed journals.
+
+The following capabilities are not implemented here:
+
+- Checkpoint manifests.
+- Cross-host fencing.
+- Authenticated journal lineage.
+- Market-data generation fields.
+- Coordinated managed failover.
+
+## Integration
+
+### Pauli
+
+Pauli can observe epoch changes through the existing v4 order-entry
+login response.
+
+A change of epoch requires reconciliation of outstanding orders and
+execution reports.
+
+An epoch change does not establish that an order was rejected,
+cancelled or never received.
+
+### Maxwell
+
+Maxwell still requires coordinated restart and recovery.
+
+Do not infer a new market-data generation solely from the
+order-entry epoch.
+
+### Faraday
+
+Faraday should block new admission until the relevant clients
+have reconciled.
+
+The startup identity log is a diagnostic, not an automatic
+discovery or authorization interface.
+
+### riskrt
+
+The venue identity should eventually participate in execution
+approval binding.
+
+Risk reservations must not be released merely because a venue
+has restarted or become unavailable.
+
+## Testing
+
+```bash
+ctest --preset gcc-release \
+    -R '^venue_identity(_smoke)?$' \
+    --output-on-failure
+```
+
+The end-to-end test verifies local ownership, abrupt termination,
+journal replay, stable history ID, increasing generation,
+changing epochs and recovery of prior execution reports.

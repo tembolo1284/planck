@@ -141,6 +141,12 @@ if(TARGET planckd)
         TIMEOUT 120
     )
 
+    # Managed journal ownership and restart, with an actual client.
+    add_test(NAME venue_identity_smoke
+             COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/e2e/venue_identity_smoke.sh
+                     $<TARGET_FILE_DIR:planckd>)
+    set_tests_properties(venue_identity_smoke PROPERTIES LABELS e2e TIMEOUT 90)
+
     # A venue, its standby, and a promotion, as separate processes.
     add_test(
         NAME replication_smoke
