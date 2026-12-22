@@ -176,6 +176,19 @@ add_library(planck::perf ALIAS planck_perf)
 
 target_link_libraries(planck_perf PUBLIC planck_core)
 
+# Startup-only spot instrument metadata.
+add_library(planck_instrument STATIC
+    src/instrument/spec.cpp
+    src/instrument/catalog.cpp
+)
+
+add_library(planck::instrument ALIAS planck_instrument)
+
+target_link_libraries(
+    planck_instrument
+    PUBLIC planck_book planck_sys
+)
+
 add_library(planck_gateway STATIC
     src/gateway/credentials.cpp
     src/gateway/gateway.cpp

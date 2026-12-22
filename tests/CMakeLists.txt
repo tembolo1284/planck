@@ -97,6 +97,27 @@ set_tests_properties(venue_identity PROPERTIES
     TIMEOUT 30
 )
 
+# Instrument metadata and exact decimal conversions.
+add_executable(
+    planck_instrument_tests
+    unit/instrument_test.cpp
+)
+
+target_link_libraries(
+    planck_instrument_tests
+    PRIVATE planck::instrument
+)
+
+add_test(
+    NAME instrument_spec
+    COMMAND planck_instrument_tests
+)
+
+set_tests_properties(
+    instrument_spec
+    PROPERTIES LABELS unit TIMEOUT 30
+)
+
 # Randomized checks against an independent model.
 # Scale with PLANCK_TEST_SCALE.
 planck_add_test(planck_property_tests LABEL property SOURCES
@@ -146,6 +167,17 @@ if(TARGET planckd)
              COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/e2e/venue_identity_smoke.sh
                      $<TARGET_FILE_DIR:planckd>)
     set_tests_properties(venue_identity_smoke PROPERTIES LABELS e2e TIMEOUT 90)
+
+    add_test(
+        NAME instrument_smoke
+        COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/e2e/instrument_smoke.sh
+                $<TARGET_FILE_DIR:planckd>
+    )
+
+    set_tests_properties(
+        instrument_smoke
+        PROPERTIES LABELS e2e TIMEOUT 120
+    )
 
     # A venue, its standby, and a promotion, as separate processes.
     add_test(

@@ -29,6 +29,8 @@
 #include "planck/sys/memory.hpp"
 #include "support.hpp"
 #include "venue_identity.hpp"
+#include "planck/instrument/catalog.hpp"
+#include "planck/journal/reader.hpp"
 
 namespace {
 
@@ -78,6 +80,7 @@ constexpr char kUsage[] =
     "  --journal DIRECTORY        record every command here, and rebuild the books from\n"
     "                             it at startup. Without this a restart starts empty.\n"
     "  --identity legacy|create|resume  managed modes need --durable; no replication\n"
+    "  --instruments FILE         spot catalog v1; managed journal only\n"
     "  --heartbeat MS             send a heartbeat to a client that has been sent\n"
     "                             nothing for this long. 0 never does.     (1000)\n"
     "  --idle-timeout MS          end a connection that nothing has been heard on\n"
@@ -135,6 +138,8 @@ struct Options {
     std::string_view journal{};
     journal::IdentityMode identity_mode = journal::IdentityMode::Legacy;
     std::uint64_t identity_epoch = 0;
+    std::string_view instruments{};
+    const planck::instrument::Catalog* catalog = nullptr;
     static constexpr std::uint32_t kNotGiven = 0xFFFF'FFFF;
     std::uint32_t journal_sync_ms = kNotGiven;
     bool durable = false;
@@ -498,7 +503,9 @@ void shard_main(Venue& venue, const Options& options, std::size_t index,
     if (options.waiting_for_standby()) {
         runtime.shard.set_commit_rule(options.durable, true);
     }
-    venue.fingerprints[index] = journal::fingerprint(config);
+    venue.fingerprints[index] = planck::instrument::bind_fingerprint(
+        journal::fingerprint(config),
+        options.catalog == nullptr ? 0 : options.catalog->fingerprint());
     runtime.life.state.store(State::Running);
 
     // Rebuild from the journal before taking live orders. Replay publishes
@@ -1043,10 +1050,21 @@ void print_stats(const Venue& venue, std::uint32_t shards) noexcept {
                                    planck::book::OrderStore::kMaxCapacity) &&
         args.number<std::uint32_t>("--stats", options.stats_seconds, 0, 86'400) &&
         args.text("--book-export", options.book_export) &&
+        args.text("--instruments", options.instruments) &&
         parse_choices(args, options) && args.finish();
     if (!parsed) {
         return false;
     }
+    if (options.instruments.data() != nullptr &&
+        (options.instruments.empty() ||
+         options.identity_mode == journal::IdentityMode::Legacy ||
+         options.band_low != 0 ||
+         options.band_ticks != (1U << 16))) {
+        std::fprintf(stderr, "planckd: --instruments needs managed identity and no "
+                             "custom global price band\n");
+        return false;
+    }
+
     if (!core::is_pow2(options.band_ticks)) {
         std::fprintf(stderr, "--band-ticks: must be a power of two\n");
         return false;
@@ -1076,9 +1094,16 @@ void assign_symbols(Venue& venue, const Options& options,
                 continue;
             }
             const core::SymbolId symbol{static_cast<std::uint16_t>(id)};
-            venue.symbols[next] = engine::SymbolConfig{.symbol = symbol,
-                                                       .band_low = core::Price{options.band_low},
-                                                       .band_ticks = options.band_ticks};
+            const auto* spec =
+                options.catalog == nullptr ?
+                    nullptr : options.catalog->find(symbol);
+
+            venue.symbols[next] = engine::SymbolConfig{
+                .symbol = symbol,
+                .band_low = spec == nullptr ?
+                    core::Price{options.band_low} : spec->band_low,
+                .band_ticks = spec == nullptr ?
+                    options.band_ticks : spec->band_ticks};
             venue.routes[next] =
                 gateway::Route{.symbol = symbol, .shard_index = static_cast<std::uint8_t>(shard)};
             ++next;
@@ -1129,6 +1154,37 @@ void shut_down(Venue& venue, std::uint32_t shards) noexcept {
     }
     if (!up) {
         return false;
+    }
+
+    // Check every managed shard header before any replay reaches the feed.
+    if (options.identity_mode == journal::IdentityMode::ResumeExisting) {
+        const std::unique_ptr<journal::Reader> reader{new journal::Reader{}};
+
+        for (std::uint32_t i = 0; i < options.shards; ++i) {
+            journal::Path path;
+
+            const Status named = journal::shard_path(
+                options.journal,
+                core::ShardId{static_cast<std::uint8_t>(i)},
+                path
+            );
+
+            if (!ok(named) ||
+                !ok(reader->open(path.c_str())) ||
+                reader->header().shard != i ||
+                reader->header().fingerprint != venue.fingerprints[i]) {
+                std::fprintf(
+                    stderr,
+                    "planckd: journal configuration mismatch or invalid "
+                    "header for shard %u (--instruments or engine settings)\n",
+                    i
+                );
+
+                return false;
+            }
+
+            reader->close();
+        }
     }
 
     // The recovery service goes up before the publisher, which hands it a
@@ -1197,10 +1253,44 @@ void shut_down(Venue& venue, std::uint32_t shards) noexcept {
 }
 
 void print_banner(const Venue& venue, const Options& options) noexcept {
-    std::printf("planckd %u shard%s, %u symbol%s (ids 1 to %u), prices %d to %lld\n",
-                options.shards, options.shards == 1 ? "" : "s", options.symbols,
-                options.symbols == 1 ? "" : "s", options.symbols, options.band_low,
-                static_cast<long long>(options.band_low) + options.band_ticks - 1);
+    if (options.catalog != nullptr) {
+        std::printf(
+            "planckd %u shards, %u symbols, per-instrument price bands\n",
+            options.shards,
+            options.symbols
+        );
+
+        std::printf(
+            "instrument-catalog version=1 fingerprint=%016llx symbols=%u\n",
+            static_cast<unsigned long long>(options.catalog->fingerprint()),
+            options.symbols
+        );
+
+        for (std::uint32_t id = 1; id <= options.symbols; ++id) {
+            const auto* spec = options.catalog->find(
+                core::SymbolId{static_cast<std::uint16_t>(id)}
+            );
+
+            std::printf(
+                "instrument symbol=%u product=%s version=%u base=%s quote=%s "
+                "tick_atoms=%llu lot_atoms=%llu band_low=%d band_ticks=%u\n",
+                id,
+                spec->product.data(),
+                spec->version,
+                spec->base.data(),
+                spec->quote.data(),
+                static_cast<unsigned long long>(spec->tick_atoms),
+                static_cast<unsigned long long>(spec->lot_atoms),
+                spec->band_low.raw(),
+                spec->band_ticks
+            );
+        }
+    } else {
+        std::printf("planckd %u shard%s, %u symbol%s (ids 1 to %u), prices %d to %lld\n",
+                    options.shards, options.shards == 1 ? "" : "s", options.symbols,
+                    options.symbols == 1 ? "" : "s", options.symbols, options.band_low,
+                    static_cast<long long>(options.band_low) + options.band_ticks - 1);
+    }
     for (std::uint32_t i = 0; i < options.shards; ++i) {
         const sys::HotThreadReport& report = venue.shards[i].shard.thread_report();
         if (options.pin) {
@@ -1485,6 +1575,32 @@ int run(Options options) noexcept {
                          static_cast<int>(reason.size()), reason.data());
             return 1;
         }
+    }
+
+    std::unique_ptr<planck::instrument::Catalog> catalog;
+
+    if (!options.instruments.empty()) {
+        catalog.reset(new planck::instrument::Catalog{});
+
+        const Status status = catalog->load_file(
+            options.instruments.data()
+        );
+
+        if (!ok(status) || catalog->size() != options.symbols) {
+            const auto reason = core::to_string(status);
+
+            std::fprintf(
+                stderr,
+                "planckd: invalid instrument catalog (%.*s); "
+                "need exactly --symbols entries\n",
+                static_cast<int>(reason.size()),
+                reason.data()
+            );
+
+            return 1;
+        }
+
+        options.catalog = catalog.get();
     }
 
     // Held until all venue threads and their journal writers are gone.

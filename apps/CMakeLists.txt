@@ -36,6 +36,8 @@ target_link_libraries(
         planck_venue_identity
 )
 
+target_link_libraries(planckd PRIVATE planck::instrument)
+
 # Follows a venue and keeps a copy of its journal.
 add_executable(planck-standby planck_standby.cpp)
 
