@@ -343,33 +343,48 @@ private:
 
 }  // namespace
 
-Status IdentityStore::begin(const char* directory, IdentityMode mode) noexcept {
+Status IdentityStore::begin(
+    const char* directory,
+    IdentityMode mode
+) noexcept {
     if (is_open()) {
         return Status::Duplicate;
     }
 
-    if (directory == nullptr || directory[0] == '\0' ||
+    if (directory == nullptr || directory[0] == 0 ||
         (mode != IdentityMode::CreateNew &&
          mode != IdentityMode::ResumeExisting &&
-         mode != IdentityMode::Legacy)) {
+         mode != IdentityMode::Legacy &&
+         mode != IdentityMode::InspectExisting)) {
         return Status::InvalidArgument;
     }
 
-    const Fd dir{::open(
-        directory,
-        O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW
-    )};
+    const Fd dir{
+        ::open(
+            directory,
+            O_RDONLY | O_DIRECTORY |
+                O_CLOEXEC | O_NOFOLLOW
+        )
+    };
 
     if (dir.get() < 0) {
         return sys::status_from_errno(errno);
     }
 
-    Fd lock{::openat(
-        dir.get(),
-        kIdentityLock,
-        O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK,
-        0600
-    )};
+    const int lock_flags =
+        mode == IdentityMode::InspectExisting
+            ? O_RDONLY
+            : O_RDWR | O_CREAT;
+
+    Fd lock{
+        ::openat(
+            dir.get(),
+            kIdentityLock,
+            lock_flags | O_CLOEXEC |
+                O_NOFOLLOW | O_NONBLOCK,
+            0600
+        )
+    };
 
     if (lock.get() < 0) {
         return sys::status_from_errno(errno);
@@ -377,7 +392,8 @@ Status IdentityStore::begin(const char* directory, IdentityMode mode) noexcept {
 
     struct stat lock_info{};
 
-    if (const Status status = regular_file(lock.get(), lock_info);
+    if (const Status status =
+            regular_file(lock.get(), lock_info);
         !ok(status)) {
         return status;
     }
@@ -386,9 +402,8 @@ Status IdentityStore::begin(const char* directory, IdentityMode mode) noexcept {
         return sys::status_from_errno(errno);
     }
 
-    // Legacy applications participate in directory ownership
-    // without creating managed identity metadata.
     if (mode == IdentityMode::Legacy) {
+        // Managed identity metadata must never be bypassed.
         for (const char* name : {kIdentityFile, kIdentityTemp}) {
             struct stat info{};
 
@@ -407,33 +422,60 @@ Status IdentityStore::begin(const char* directory, IdentityMode mode) noexcept {
         }
 
         lock_fd_ = lock.release();
+
         return Status::Ok;
     }
 
     IdentityRecord record{};
-    const Status found = read_record(dir.get(), record);
+
+    const Status found = read_record(
+        dir.get(),
+        record
+    );
+
+    // Offline inspection acquires exclusive ownership
+    // without advancing the venue generation.
+    if (mode == IdentityMode::InspectExisting) {
+        if (!ok(found)) {
+            return found;
+        }
+
+        identity_ = RunIdentity{
+            record.history,
+            record.generation,
+            record.epoch
+        };
+
+        lock_fd_ = lock.release();
+
+        return Status::Ok;
+    }
 
     if (mode == IdentityMode::CreateNew) {
         if (found != Status::NotFound) {
-            return ok(found) ? Status::Duplicate : found;
+            return ok(found)
+                ? Status::Duplicate
+                : found;
         }
 
-        if (const Status status = empty_for_creation(dir.get());
+        if (const Status status =
+                empty_for_creation(dir.get());
             !ok(status)) {
             return status;
         }
 
-        if (const Status status = random_bytes(
-                &record.history,
-                sizeof(record.history)
-            ); !ok(status)) {
+        if (const Status status =
+                random_bytes(
+                    &record.history,
+                    sizeof(record.history)
+                );
+            !ok(status)) {
             return status;
         }
 
         if (!record.history.valid()) {
             return Status::Io;
         }
-
     } else if (!ok(found)) {
         return found;
     }
@@ -445,20 +487,24 @@ Status IdentityStore::begin(const char* directory, IdentityMode mode) noexcept {
 
     const std::uint64_t previous_epoch = record.epoch;
 
-    if (const Status status = random_bytes(
-            &record.epoch,
-            sizeof(record.epoch)
-        ); !ok(status)) {
+    if (const Status status =
+            random_bytes(
+                &record.epoch,
+                sizeof(record.epoch)
+            );
+        !ok(status)) {
         return status;
     }
 
-    if (record.epoch == 0 || record.epoch == previous_epoch) {
+    if (record.epoch == 0 ||
+        record.epoch == previous_epoch) {
         return Status::Io;
     }
 
     ++record.generation;
 
-    if (const Status status = publish(dir.get(), record);
+    if (const Status status =
+            publish(dir.get(), record);
         !ok(status)) {
         return status;
     }

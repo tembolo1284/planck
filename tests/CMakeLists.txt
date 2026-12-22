@@ -297,3 +297,91 @@ if(CARGO_EXECUTABLE)
         TIMEOUT 600
     )
 endif()
+
+# Offline checkpoint audit.
+add_executable(
+    planck_checkpoint_tests
+    unit/checkpoint_test.cpp
+)
+
+target_include_directories(
+    planck_checkpoint_tests
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
+)
+
+target_link_libraries(
+    planck_checkpoint_tests
+    PRIVATE planck::journal
+)
+
+add_test(
+    NAME checkpoint_unit
+    COMMAND planck_checkpoint_tests
+)
+
+set_tests_properties(
+    checkpoint_unit
+    PROPERTIES
+        LABELS unit
+        TIMEOUT 30
+)
+
+if(TARGET planck-checkpoint AND TARGET planckd)
+    add_test(
+        NAME checkpoint_smoke
+        COMMAND bash
+            ${CMAKE_CURRENT_SOURCE_DIR}/e2e/checkpoint_smoke.sh
+            $<TARGET_FILE_DIR:planckd>
+    )
+
+    set_tests_properties(
+        checkpoint_smoke
+        PROPERTIES
+            LABELS e2e
+            TIMEOUT 120
+    )
+endif()
+
+# Matching-state replay audit, independent of the daemon's running state.
+add_executable(
+    planck_state_audit_tests
+    unit/state_audit_test.cpp
+)
+
+target_include_directories(
+    planck_state_audit_tests
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}
+)
+
+target_link_libraries(
+    planck_state_audit_tests
+    PRIVATE planck::audit
+)
+
+add_test(
+    NAME state_audit_unit
+    COMMAND planck_state_audit_tests
+)
+
+set_tests_properties(
+    state_audit_unit
+    PROPERTIES
+        LABELS unit
+        TIMEOUT 60
+)
+
+if(TARGET planck-state-audit AND TARGET planckd)
+    add_test(
+        NAME state_audit_smoke
+        COMMAND bash
+            ${CMAKE_CURRENT_SOURCE_DIR}/e2e/state_audit_smoke.sh
+            $<TARGET_FILE_DIR:planckd>
+    )
+
+    set_tests_properties(
+        state_audit_smoke
+        PROPERTIES
+            LABELS e2e
+            TIMEOUT 120
+    )
+endif()

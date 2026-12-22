@@ -23,7 +23,7 @@ struct RunIdentity {
     HistoryId history{};
     std::uint64_t generation = 0;
 
-    // Opaque 64-bit token used by the v4 order-entry gateway.
+    // Opaque token identifying a particular venue run.
     std::uint64_t epoch = 0;
 
     constexpr bool operator==(const RunIdentity&) const noexcept = default;
@@ -33,28 +33,26 @@ enum class IdentityMode : std::uint8_t {
     CreateNew,
     ResumeExisting,
     Legacy,
+    InspectExisting,
 };
 
 inline constexpr char kIdentityFile[] = "venue.identity";
 inline constexpr char kIdentityLock[] = "venue.identity.lock";
 inline constexpr char kIdentityTemp[] = "venue.identity.tmp";
 
-// Startup-only metadata, not a command journal and not a wire format.
+// Startup-only metadata, not a command journal or wire format.
 //
-// The directory must already exist on durable local storage and must not
-// be renamed, restored or modified by another program while held.
+// CreateNew and ResumeExisting commit the next generation before
+// returning success. Legacy takes the same exclusive ownership lock
+// without publishing identity metadata.
 //
-// begin() commits the next generation before returning Ok and holds an
-// exclusive advisory lock until close() or process exit. Legacy mode
-// takes that same lock without publishing an identity.
+// InspectExisting reads the committed identity under the exclusive
+// lock without changing its generation or epoch.
 //
-// Failed begin() publishes no RunIdentity to the caller; a failed sync
-// may still have consumed a generation.
+// The directory must not be renamed, restored or modified externally
+// while ownership is held.
 //
-// This is local directory ownership, NOT cross-host fencing. Copying or
-// restoring an old identity file does not establish an exclusive primary
-// or prove that its journal is current. Legacy adoption and standby
-// promotion need their own explicit coordinated procedures.
+// This is local directory ownership, not cross-host fencing.
 class IdentityStore {
 public:
     IdentityStore() noexcept = default;
@@ -77,7 +75,6 @@ public:
         return lock_fd_ >= 0;
     }
 
-    // Zero before begin(), in Legacy mode, and after close().
     [[nodiscard]] RunIdentity identity() const noexcept {
         return identity_;
     }

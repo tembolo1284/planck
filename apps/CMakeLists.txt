@@ -78,3 +78,31 @@ target_link_libraries(
         planck_apps_support
         planck::journal
 )
+
+# Offline journal prefix audit.
+# This is not a matching-engine snapshot.
+add_executable(
+    planck-checkpoint
+    planck_checkpoint.cpp
+)
+
+target_link_libraries(
+    planck-checkpoint
+    PRIVATE
+        planck_apps_support
+        planck::journal
+)
+
+# Offline, read-only matching-state audit.
+add_executable(
+    planck-state-audit
+    planck_state_audit.cpp
+)
+
+target_link_libraries(
+    planck-state-audit
+    PRIVATE
+        planck_apps_support
+        planck::audit
+        planck::instrument
+)

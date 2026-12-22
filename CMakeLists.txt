@@ -230,6 +230,9 @@ target_link_libraries(planck_recovery PUBLIC
 add_library(planck_journal STATIC
     src/journal/format.cpp
     src/journal/identity.cpp
+    src/journal/checkpoint.cpp
+    src/journal/checkpoint_scan.cpp
+    src/journal/checkpoint_store.cpp
     src/journal/reader.cpp
     src/journal/recorder.cpp
     src/journal/writer.cpp
@@ -238,6 +241,21 @@ add_library(planck_journal STATIC
 add_library(planck::journal ALIAS planck_journal)
 
 target_link_libraries(planck_journal PUBLIC planck_engine)
+
+# Offline deterministic replay and independent order-image reconciliation.
+add_library(planck_audit STATIC
+    src/audit/state.cpp
+    src/audit/replay.cpp
+)
+
+add_library(planck::audit ALIAS planck_audit)
+
+target_link_libraries(
+    planck_audit
+    PUBLIC
+        planck_journal
+        planck_recovery
+)
 
 # Copying a venue's journal to a standby as it is written.
 add_library(planck_replication STATIC
