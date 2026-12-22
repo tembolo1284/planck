@@ -1,0 +1,6 @@
+audit_version=1 history=d39d8c6aaa9237d8c45419a871286003 generation=1
+shard=0 commands=3 reports=2 events=2 trades=0 resting=0
+shard=0 command=f85fcdd3cd0b78b3 state=ff5c77b6be957077 reports=56cd52d9f43d2c9b market=8a08c827df3be07c clients=af903e8078a86366
+shard=1 commands=4 reports=4 events=4 trades=0 resting=0
+shard=1 command=3edba66cefc8f979 state=819712e6b2ad7af4 reports=0ef922f7814e96a3 market=f6dec677556adef5 clients=325f9cab9c271d47
+state audit verified
