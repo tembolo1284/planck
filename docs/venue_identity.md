@@ -60,6 +60,29 @@ epoch through its existing v4 login response.
 
 Clients must treat report positions as epoch-scoped.
 
+### Gate 3 retained report contract
+
+The Gate 3 profile has one shard, a complete durable journal, a fixed catalog,
+one order per session and enough retention for every report. In this profile
+replay reproduces the acceptance and execution in positions 1 and 2 with
+the same order ID, match ID, quantities, price and timestamps. The buyer
+receives report 3 for the remaining quantity. An explicit cancel replays
+unchanged. An open order receives a new disconnected cancellation on resume.
+
+The new login starts a new numbering domain. Equality of positions alone
+never proves continuity. This profile excludes gateway-only rejects,
+retention gaps and cross-shard reordering. Compare the whole retained prefix
+under verified history and refuse differences. See S-28 and S-41.
+
+With the venue stopped, use the [offline checkpoint](checkpoints.md)
+and independent state audit. The single startup command closes all sessions.
+If an order was open, state, market and report fingerprints change, the
+client fingerprint stays fixed and no new trade appears.
+
+Run the native regression with both SIGTERM and SIGKILL on Linux.
+
+    python3 -IB tests/e2e/managed_report_replay.py build/gcc-release/apps
+
 Generation gaps are allowed: a failed startup may already have
 committed its new identity.
 
@@ -122,7 +145,6 @@ Do not manually restore, clone, truncate or adopt managed journals.
 
 The following capabilities are not implemented here:
 
-- Checkpoint manifests.
 - Cross-host fencing.
 - Authenticated journal lineage.
 - Market-data generation fields.
@@ -158,8 +180,8 @@ discovery or authorization interface.
 
 ### riskrt
 
-The venue identity should eventually participate in execution
-approval binding.
+The managed paper adapter binds the original approval to the venue history
+and admission epoch. A later login does not rewrite that approval.
 
 Risk reservations must not be released merely because a venue
 has restarted or become unavailable.
