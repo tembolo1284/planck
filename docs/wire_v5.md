@@ -4,6 +4,17 @@ Decided on 2026-12-29 as S-45. This is the decision, and the plan at the
 end says how much of it is built. [protocol.md](protocol.md) describes what
 the code does today.
 
+Revised the same day, after faraday forked a venue on purpose: two venues
+resumed from one copied journal, on the same history and the same
+generation, and both accepted client order 1 (faraday `021060e`). Three
+things changed, and each is marked "revised" below:
+
+- The epoch travels with the identity everywhere, so that two starts made
+  from one copy can be told apart.
+- A consumer refuses such a twin.
+- The order of generations is good for one directory only. Where there is
+  an ownership record, it decides.
+
 ## Why
 
 A managed venue already knows who it is. `venue.identity` holds a 128-bit
@@ -42,7 +53,14 @@ History and generation are the ones in `venue.identity`. All zero means an
 unmanaged venue, one started without `--identity`.
 
 The epoch stays what it is: the name of one run's report numbers (S-35).
-It is not part of the identity, because a consumer cannot order two epochs.
+It is not in `VenueId`, because a consumer cannot order two epochs.
+
+Revised: a consumer can still tell two epochs apart, and that is what it
+needs to catch a twin. The epoch is random and new at every start, so
+history, generation and epoch together name one start and no other. The
+epoch therefore travels beside the `VenueId` on every surface. The login
+messages carry it already. The feed header and the two recovery headers
+gain it.
 
 ## What changes
 
@@ -50,12 +68,12 @@ It is not part of the identity, because a consumer cannot order two epochs.
 
 | Message | v4 bytes | v5 bytes | Change |
 |---------|---------:|---------:|--------|
-| Feed `PacketHeader` | 16 | 40 | The 4 reserved bytes become a 2-byte protocol version and 2 reserved. A `VenueId` follows. |
+| Feed `PacketHeader` | 16 | 48 | The 4 reserved bytes become a 2-byte protocol version and 2 reserved. A `VenueId` and the epoch follow. (Revised: 40 without the epoch.) |
 | `LoginRequest` | 40 | 64 | Adds a `VenueId`: the history the client expects and the highest generation it has seen. Zero if it has none. |
 | `LoginAccepted` | 40 | 64 | Adds the venue's `VenueId`. |
 | `LoginRejected` | same | same | Two more reasons: `WrongVenue` and `StaleVenue`. |
-| `SnapshotBegin` | 24 | 48 | Adds the `VenueId` of the venue that made the snapshot. |
-| `ReplayBegin` | 24 | 48 | Adds the `VenueId` of the venue that kept the messages. |
+| `SnapshotBegin` | 24 | 56 | Adds the `VenueId` and the epoch of the venue that made the snapshot. (Revised: 48 without the epoch.) |
+| `ReplayBegin` | 24 | 56 | Adds the `VenueId` and the epoch of the venue that kept the messages. (Revised: 48 without the epoch.) |
 | Replication `Hello` | 16 | 40 | Link version 2. Each end sends one, with its `VenueId`. Two more verdicts: `WrongHistory` and `Stale`. |
 
 Messages not listed keep their layout. The journal stays at format 3.
@@ -72,7 +90,9 @@ subscriber can refuse what it does not speak.
    datagram and no replication link before the new generation is durable.
 2. **A promotion is a start.** Taking over is `planckd --identity resume`
    on the standby's directory, so the promoted venue has a higher
-   generation than the primary it replaces.
+   generation than the primary it replaces, at that moment. Revised: it
+   does not stay higher if the old primary is started again. See "What
+   this does not do".
 3. **A standby keeps the primary's identity.** `planck-standby` writes the
    history and the generation it was sent into its own `venue.identity`,
    durably, before it acknowledges a record. Managed identity is then
@@ -97,17 +117,36 @@ venue says: a client, a feed subscriber, a standby, and the programs in
 2. Another history is refused. A consumer never changes history by itself.
 3. The same history with a generation below the highest seen is refused.
    That is the stale writer.
-4. The same history with a higher generation is accepted, and becomes the
+4. Revised: the same history and the same generation under another epoch
+   is a twin, two starts made from one copy of `venue.identity`. It is
+   refused. The consumer stays with the start it follows and says so
+   loudly, because nothing on the wire shows which twin is the rightful
+   one.
+5. The same history with a higher generation is accepted, and becomes the
    new floor. Nothing held from the generation before is assumed to carry
    on. A feed subscriber goes stale and recovers by snapshot (S-40). A
    client reconciles by order id and match id under the new epoch (S-41).
-5. A consumer that keeps state across its own restart keeps the floor with
-   it.
-6. An all-zero identity is accepted only by a consumer that was told to
+6. A consumer that keeps state across its own restart keeps the floor with
+   it, and the epoch that goes with it.
+7. An all-zero identity is accepted only by a consumer that was told to
    allow unmanaged venues. Tests, benchmarks and a closed lab do that.
+8. Revised: where there is an ownership record, it decides. A consumer
+   that can read one admits only the start the record names, by history,
+   generation and epoch, and rules 3 to 5 do not override it. faraday
+   keeps such a record: a chain of terms, each naming one start.
 
 ## What this does not do
 
+- **Revised: the generation orders the starts of one directory, not of a
+  lineage.** A journal restored onto a replacement host and the original
+  it was copied from both count on from the same number. Start the
+  original twice and it outranks the replacement. The same happens after a
+  promotion, if the old primary is started again while it is cut off, for
+  instance by a supervisor. Only something outside the venues can say
+  which start owns a history. That is an ownership record, and a consumer
+  without one has the order of generations and nothing better. Whether
+  `planckd` itself should refuse to open its ports without a grant from
+  such a record is open: D-23.
 - **A primary cut off from everything cannot learn that it is stale.**
   What contains it is consumers refusing the lower generation, and strict
   `--wait-for-standby`, under which it answers nobody (D-22).
@@ -137,13 +176,22 @@ venue says: a client, a feed subscriber, a standby, and the programs in
   new journal format would add a migration and nothing else.
 - **Choosing a primary by consensus.** Promotion is manual, decided on
   2026-11-29.
+- **Revised: the epoch inside `VenueId`.** It would make the identity one
+  32-byte struct, and the login messages would carry the epoch twice or
+  have to be laid out again. Beside it costs the same bytes on the feed
+  and leaves the login messages as they are.
+- **Revised: an identity that names a journal position**, by a digest of
+  the journal up to the point where two copies parted. Both copies extend
+  the same bytes, so it can be checked (faraday `d273787`). faraday's
+  ownership record already holds that digest for each term, which is where
+  it is used.
 
 ## Plan
 
 | Step | Where | What | State |
 |-----:|-------|------|-------|
-| V1 | planck | `VenueId` in the wire types and both codecs, the feed header, login and recovery messages, version 5 fixtures, `planck-wire` 0.5.0 | C++ done: the layouts and the version 5 fixtures are in, with every identity still zero. `planck-wire` 0.5.0 is next. |
-| V2 | planck | The gateway, publisher, recovery service and the programs in `apps/` fill in and check the identity | |
+| V1 | planck | `VenueId` in the wire types and both codecs, the feed header, login and recovery messages, version 5 fixtures, `planck-wire` 0.5.0 | The C++ layouts and the version 5 fixtures are in (`a87229e`), with every identity still zero and without the epoch in the feed and recovery headers. Next, in one commit: that epoch, and `planck-wire` 0.5.0. |
+| V2 | planck | The gateway, publisher, recovery service and the programs in `apps/` fill in and check the identity and the epoch, twins included | |
 | V3 | planck | Replication link version 2, the standby keeps the identity, `--identity` with `--replicate`, the generation committed before any port opens | |
 | V4 | maxwell, pauli, faraday | The consumers move to version 5 and follow the rules above | |
 
