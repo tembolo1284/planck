@@ -96,4 +96,24 @@ std::string_view to_string(RecoveryRejectReason reason) noexcept {
     return "Unknown";
 }
 
+std::string_view to_string(LoginRejectReason reason) noexcept {
+    switch (reason) {
+        case LoginRejectReason::BadCredentials:
+            return "BadCredentials";
+        case LoginRejectReason::AlreadyLoggedIn:
+            return "AlreadyLoggedIn";
+        case LoginRejectReason::UnsupportedVersion:
+            return "UnsupportedVersion";
+        case LoginRejectReason::ServerFull:
+            return "ServerFull";
+        case LoginRejectReason::BadSequence:
+            return "BadSequence";
+        case LoginRejectReason::WrongVenue:
+            return "WrongVenue";
+        case LoginRejectReason::StaleVenue:
+            return "StaleVenue";
+    }
+    return "Unknown";
+}
+
 }  // namespace planck::wire

@@ -250,21 +250,37 @@ expect venue2.log '^clients: 9 reports from before this start are held again, ' 
 
 # The recovery service was rebuilt with it: it heard the journal replayed
 # onto the feed, and then the venue cancel everything that rested.
-timeout 20 "$bin/planck-mdtap" --stream 1 --recovery "127.0.0.1:$recovery_port" \
-    --snapshot > "$work/recover2.log" 2>&1 || fail "no recovery service after a restart"
-expect recover2.log '^snapshot stream=1 last_sequence=5 orders=0$' \
-    "the recovery service was not rebuilt with the venue"
+#
+# That cancel is a new command, and this venue is durable, so the feed is
+# not told of it until it is on disk. A snapshot asked for the moment the
+# venue is ready can still be the one from before it: one resting order,
+# feed message 4. That answer is right, only one message early, so ask
+# until the service has caught up (F-47).
+recovered=""
+for _ in $(seq 1 50); do
+    timeout 20 "$bin/planck-mdtap" --stream 1 --recovery "127.0.0.1:$recovery_port" \
+        --snapshot > "$work/recover2.log" 2>&1 || fail "no recovery service after a restart"
+    if grep -Eq '^snapshot stream=1 last_sequence=5 orders=0$' "$work/recover2.log"; then
+        recovered=yes
+        break
+    fi
+    sleep 0.1
+done
+[ -n "$recovered" ] || fail "the recovery service was not rebuilt with the venue"
 
 # A client whose line goes dead. It logs in as client 2 and rests an order
 # in symbol 2, by hand, byte by byte, and then says nothing more: no logout,
 # no close, no heartbeat. The connection stays open until the end of this
 # script. The venue must give up on it by itself.
 exec 9<>"/dev/tcp/127.0.0.1/$order_port" || fail "could not open a raw connection"
-# LoginRequest: length 40, type 1, protocol 4, client 2, token 2002, and no
-# earlier reports asked for.
-printf '\x28\x00\x01\x00\x04\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00' >&9
+# LoginRequest: length 64, type 1, protocol 5, client 2, token 2002, no
+# earlier reports asked for, and no venue in particular expected: 24 zero
+# bytes where a VenueId goes.
+printf '\x40\x00\x01\x00\x05\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00' >&9
 printf '\xd2\x07\x00\x00\x00\x00\x00\x00' >&9
 printf '\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00' >&9
+printf '\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00' >&9
+printf '\x00\x00\x00\x00\x00\x00\x00\x00' >&9
 # NewOrder: length 32, type 0x10, symbol 2, buy, limit, id 6, price 400, qty 5,
 # day. The id is 6 because client 2 used 1 to 5 before the restart, and the
 # venue knows that from its journal. The order is sent twice, as a client

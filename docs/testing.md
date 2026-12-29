@@ -50,8 +50,10 @@ skipped there. So does a machine without Python's `cffi`. A machine
 without `cargo` runs one fewer again.
 
 Eighteen of the unit tests, `WireFixtures.*`, compare every message with a
-file under `tests/fixtures/wire/v4/`, and the Rust tests read the same
-files. That is what keeps the two codecs the same. The files are part of
+file under `tests/fixtures/wire/v5/`, and the Rust tests read the same
+files. That is what keeps the two codecs the same. (Until `planck-wire`
+0.5.0 the Rust tests still read `v4/`: see the end of
+[protocol.md](protocol.md).) The files are part of
 the repository. `PLANCK_WRITE_FIXTURES=1` rewrites them from the C++ side:
 set it only when the wire format is meant to change.
 

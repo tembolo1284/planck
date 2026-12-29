@@ -8,8 +8,11 @@ and offset given here.
 
 ## Common rules
 
-- Protocol version 4. A client that logs in with any other is refused.
-  Version 5 is decided and not yet built: [wire_v5.md](wire_v5.md).
+- Protocol version 5. A client that logs in with any other is refused.
+  Version 5 put the venue's identity on the wire: [wire_v5.md](wire_v5.md)
+  says why, and what whoever reads it must do with it. The layouts are in
+  place. The venue does not fill the identity in or check it yet, so every
+  `VenueId` below is all zero for now (step V2 there).
 - Every integer is little-endian. There is no padding inside a message.
 - Reserved bytes must be zero when sent. The venue rejects a client message
   whose reserved bytes are not zero.
@@ -23,8 +26,24 @@ and offset given here.
 | 2 | 1 | `type` | Message type, from the tables below |
 | 3 | 1 | `reserved` | Zero |
 
-The largest message is 48 bytes. Offsets in the tables below count from the
-start of the message, so every body starts at offset 4.
+The largest message is 64 bytes, and the largest report is 48. Offsets in
+the tables below count from the start of the message, so every body starts
+at offset 4.
+
+### The venue's identity
+
+A `VenueId` is 24 bytes and appears inside several messages below.
+
+| Offset | Size | Field | Meaning |
+|-------:|-----:|-------|---------|
+| 0 | 8 | `history_high` | High half of the 128-bit history id in `venue.identity` |
+| 8 | 8 | `history_low` | Low half |
+| 16 | 8 | `generation` | Which start of that history this is. Goes up by one at every start. |
+
+All zero is an unmanaged venue, one started without `--identity`, or "no
+venue in particular" where a client or subscriber fills it in. A generation
+with no history is malformed. Another history is another venue. The same
+history with a lower generation is a venue that has been replaced.
 
 ## Order entry (TCP)
 
@@ -211,17 +230,18 @@ report anywhere, so send in order.
 
 ### Client to venue
 
-**LoginRequest**, type 0x01, 40 bytes
+**LoginRequest**, type 0x01, 64 bytes
 
 | Offset | Size | Field | Meaning |
 |-------:|-----:|-------|---------|
-| 4 | 2 | `protocol_version` | 4 |
+| 4 | 2 | `protocol_version` | 5 |
 | 6 | 2 | reserved | |
 | 8 | 4 | `client_id` | Who you are, 1 to 65,535. One connection per client id at a time. |
 | 12 | 4 | reserved | |
 | 16 | 8 | `token` | The secret the venue holds for this client id. Ignored by a venue started without `--clients`. |
 | 24 | 8 | `epoch` | From the `LoginAccepted` of an earlier connection. 0 if there was none. |
 | 32 | 8 | `next_report` | The number of the first report you have not seen. 0: send nothing from before. 1: send everything held. |
+| 40 | 24 | `known` | A `VenueId`: the history you expect and the highest generation of it you have seen. All zero if you expect no venue in particular. |
 
 **Heartbeat**, type 0x04, 4 bytes. Header only. Either side may send it.
 Nobody answers it.
@@ -250,7 +270,7 @@ Nobody answers it.
 
 ### Venue to client
 
-**LoginAccepted**, type 0x02, 40 bytes
+**LoginAccepted**, type 0x02, 64 bytes
 
 | Offset | Size | Field | Meaning |
 |-------:|-----:|-------|---------|
@@ -260,12 +280,13 @@ Nobody answers it.
 | 16 | 8 | `next_report` | The number of the first report this connection will carry. Count from here. |
 | 24 | 8 | `live_from` | The number the first new report will have. Those below it are from before this login. |
 | 32 | 8 | `last_client_order_id` | The highest order id the venue has had from this session |
+| 40 | 24 | `venue` | A `VenueId`: who answered. Hang up on another history, or on a generation below one you have seen. |
 
 **LoginRejected**, type 0x03, 8 bytes
 
 | Offset | Size | Field | Meaning |
 |-------:|-----:|-------|---------|
-| 4 | 1 | `reason` | 0 bad credentials, 1 already logged in, 2 unsupported version, 3 server full (defined, not sent today), 4 bad sequence: `next_report` is above any report that exists |
+| 4 | 1 | `reason` | 0 bad credentials, 1 already logged in, 2 unsupported version, 3 server full (defined, not sent today), 4 bad sequence: `next_report` is above any report that exists, 5 wrong venue: you expect another history, 6 stale venue: you have seen a later generation of this one (5 and 6 are defined, not sent yet) |
 | 5 | 3 | reserved | |
 
 Bad credentials covers a client id of zero or above 65,535, a client that
@@ -361,7 +382,7 @@ PORT + N. The address may be a multicast group or a plain address.
 
 ### Datagram
 
-Each datagram is a 16-byte packet header followed by `count` whole messages,
+Each datagram is a 40-byte packet header followed by `count` whole messages,
 in the common message format. A datagram is at most 1400 bytes.
 
 | Offset | Size | Field | Meaning |
@@ -369,7 +390,9 @@ in the common message format. A datagram is at most 1400 bytes.
 | 0 | 8 | `sequence` | Sequence number of the first message here. Each one after it is one higher. Starts at 1. |
 | 8 | 2 | `count` | Messages in this datagram. Zero means heartbeat. |
 | 10 | 2 | `stream_id` | The shard |
-| 12 | 4 | reserved | |
+| 12 | 2 | `version` | 5. Drop a datagram in a version you do not speak. |
+| 14 | 2 | reserved | |
+| 16 | 24 | `venue` | A `VenueId`: the venue that sent this |
 
 A **heartbeat** has `count` zero, and `sequence` is the number the next real
 message will carry. One is sent after a second of silence. If it names a
@@ -429,7 +452,7 @@ for a snapshot: see "Market data recovery" below.
 
 ### Recovering a gap
 
-Send one 16-byte packet header, as a UDP datagram, to the venue's retransmit
+Send one 40-byte packet header, as a UDP datagram, to the venue's retransmit
 port (`planckd --retransmit`, default 30000):
 
 | Field | Set to |
@@ -437,6 +460,8 @@ port (`planckd --retransmit`, default 30000):
 | `sequence` | First message you are missing |
 | `count` | How many you want. The venue sends at most 512 per request. |
 | `stream_id` | The stream |
+| `version` | 5. A request in another version is not answered. |
+| `venue` | The venue you follow, or all zero |
 
 The venue sends the messages, in ordinary datagrams, to the address the
 request came from. It answers nothing if the range is older than its
@@ -575,20 +600,20 @@ has no options for them yet (W-113).
 
 | Offset | Size | Field | Meaning |
 |-------:|-----:|-------|---------|
-| 4 | 2 | `protocol_version` | 4 |
+| 4 | 2 | `protocol_version` | 5 |
 | 6 | 2 | `stream_id` | The stream, which is the shard |
 
 **ReplayRequest**, type 0x51, 24 bytes
 
 | Offset | Size | Field | Meaning |
 |-------:|-----:|-------|---------|
-| 4 | 2 | `protocol_version` | 4 |
+| 4 | 2 | `protocol_version` | 5 |
 | 6 | 2 | `stream_id` | The stream |
 | 8 | 8 | `first_sequence` | The feed sequence number of the first message you want |
 | 16 | 4 | `count` | How many |
 | 20 | 4 | reserved | 0 |
 
-**SnapshotBegin**, type 0x52, 24 bytes
+**SnapshotBegin**, type 0x52, 48 bytes
 
 | Offset | Size | Field | Meaning |
 |-------:|-----:|-------|---------|
@@ -597,6 +622,7 @@ has no options for them yet (W-113).
 | 8 | 8 | `last_sequence` | The snapshot holds the effect of every feed message up to and including this one |
 | 16 | 4 | `orders` | How many `MdAddOrder` messages follow, before `SnapshotEnd` |
 | 20 | 4 | reserved | 0 |
+| 24 | 24 | `venue` | A `VenueId`: the venue whose books these are |
 
 **SnapshotEnd**, type 0x53, 16 bytes
 
@@ -606,7 +632,7 @@ has no options for them yet (W-113).
 | 6 | 2 | reserved | 0 |
 | 8 | 8 | `last_sequence` | As in `SnapshotBegin` |
 
-**ReplayBegin**, type 0x54, 24 bytes
+**ReplayBegin**, type 0x54, 48 bytes
 
 | Offset | Size | Field | Meaning |
 |-------:|-----:|-------|---------|
@@ -615,6 +641,7 @@ has no options for them yet (W-113).
 | 8 | 8 | `first_sequence` | The number of the first message that follows |
 | 16 | 4 | `count` | How many follow. Can be fewer than you asked for. |
 | 20 | 4 | reserved | 0 |
+| 24 | 24 | `venue` | A `VenueId`: the venue that kept these messages |
 
 **RecoveryRejected**, type 0x55, 8 bytes
 
@@ -716,7 +743,20 @@ changed, and a version 3 client would work unaltered if the venue let it
 in. It does not, because one number for the whole protocol is simpler to
 reason about than one per connection type.
 
-Every message is also a file under `tests/fixtures/wire/v4/`, written by
+It went to version 5 when the venue's identity went on the wire (S-45,
+[wire_v5.md](wire_v5.md)). The feed header grew from 16 bytes to 40 and
+gained a version of its own, the two login messages grew to 64, and the
+two messages that begin a recovery answer grew to 48. The largest report
+is still 48 bytes: `wire::kMaxReportSize` now says so apart from
+`wire::kMaxMessageSize`, because the engine and the gateway keep reports in
+slots of that size.
+
+Every message is also a file under `tests/fixtures/wire/v5/`, written by
 the C++ codec and read by the Rust one in `rust/planck-wire`. A change to
 the format means a new directory, new files and both codecs in the same
 commit.
+
+Version 5 is the one time that rule was bent, to keep the change small
+enough to review: the C++ codec moved first. Until `planck-wire` 0.5.0
+follows in the next commit, the Rust codec still speaks version 4 and
+reads `tests/fixtures/wire/v4/`.

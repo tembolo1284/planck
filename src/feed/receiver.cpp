@@ -45,7 +45,10 @@ bool Receiver::accept(std::span<const std::byte> datagram, wire::PacketHeader& h
         return false;
     }
     std::memcpy(&header, datagram.data(), sizeof(header));
-    if (header.stream_id != stream_id_ || header.reserved != 0 || header.sequence == 0) {
+    // A datagram in a version this code does not speak is not read at all:
+    // nothing after the version can be trusted to mean what it means here.
+    if (header.version != wire::kProtocolVersion || header.stream_id != stream_id_ ||
+        header.reserved != 0 || header.sequence == 0) {
         ++stats_.ignored;
         return false;
     }

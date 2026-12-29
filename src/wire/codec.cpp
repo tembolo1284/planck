@@ -90,7 +90,7 @@ Frame next_frame(std::span<const std::byte> buffer) noexcept {
 }
 
 bool well_formed(const LoginRequest& message) noexcept {
-    return message.reserved == 0 && message.reserved2 == 0;
+    return message.reserved == 0 && message.reserved2 == 0 && message.known.well_formed();
 }
 
 bool well_formed(const SnapshotRequest&) noexcept {

@@ -105,7 +105,7 @@ struct Report {
     // sequence. A consumer that tells nobody anything before it is safe on
     // disk compares it with Shard::durable(), using durable_by().
     std::uint32_t commit = 0;
-    std::array<std::byte, wire::kMaxMessageSize> bytes{};
+    std::array<std::byte, wire::kMaxReportSize> bytes{};
 };
 
 static_assert(sizeof(Report) == core::kCacheLine);

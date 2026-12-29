@@ -167,9 +167,13 @@ protected:
         return datagrams;
     }
 
+    // The header of a datagram, or one that says nothing if the datagram is
+    // too short to have one.
     static wire::PacketHeader header_of(const std::vector<std::byte>& datagram) {
         wire::PacketHeader header;
-        std::memcpy(&header, datagram.data(), sizeof(header));
+        if (datagram.size() >= sizeof(header)) {
+            std::memcpy(&header, datagram.data(), sizeof(header));
+        }
         return header;
     }
 
@@ -417,6 +421,17 @@ TEST_F(FeedTest, DuplicateAndForeignDatagramsAreIgnored) {
     header.sequence = 5;
     std::memcpy(other_stream.data(), &header, sizeof(header));
     EXPECT_EQ(receiver.ingest(other_stream, delivered), 0U);
+
+    // The next four messages, by their number, but in a version this
+    // receiver does not speak. It must not read past the version.
+    auto other_version = datagrams[0];
+    header = header_of(other_version);
+    ASSERT_EQ(header.version, wire::kProtocolVersion);
+    header.version = static_cast<std::uint16_t>(wire::kProtocolVersion + 1);
+    header.sequence = 5;
+    std::memcpy(other_version.data(), &header, sizeof(header));
+    EXPECT_EQ(receiver.ingest(other_version, delivered), 0U)
+        << "read a datagram in another version";
 
     const std::array<std::byte, 5> runt{};
     EXPECT_EQ(receiver.ingest(runt, delivered), 0U);
@@ -678,14 +693,15 @@ TEST_F(FeedTest, RetransmitPortRefusesNonsense) {
     ask({.sequence = 2990, .count = 0, .stream_id = 2, .reserved = 0});     // asks for nothing
     ask({.sequence = 2990, .count = 5, .stream_id = 7, .reserved = 0});     // no such stream
     ask({.sequence = 2990, .count = 5, .stream_id = 2, .reserved = 1});     // reserved must be zero
+    ask({.sequence = 2990, .count = 5, .stream_id = 2, .version = 4});      // not this version
     ask({.sequence = 2990, .count = 5, .stream_id = 2, .reserved = 0});     // fine
 
-    for (int round = 0; round < 2000 && publisher_->stats().retransmit_requests < 7; ++round) {
+    for (int round = 0; round < 2000 && publisher_->stats().retransmit_requests < 8; ++round) {
         static_cast<void>(publisher_->poll());
         ::usleep(50);
     }
-    EXPECT_EQ(publisher_->stats().retransmit_requests, 7U);
-    EXPECT_EQ(publisher_->stats().retransmit_refused, 6U);
+    EXPECT_EQ(publisher_->stats().retransmit_requests, 8U);
+    EXPECT_EQ(publisher_->stats().retransmit_refused, 7U);
     EXPECT_EQ(publisher_->stats().retransmitted_messages, 5U);
 
     // The one good request is answered to the asker, in the live format.

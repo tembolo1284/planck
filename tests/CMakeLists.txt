@@ -71,7 +71,7 @@ planck_add_test(planck_unit_tests LABEL unit SOURCES
 # The wire format as files, shared with rust/planck-wire.
 # See unit/wire_fixture_test.cpp.
 target_compile_definitions(planck_unit_tests PRIVATE
-    PLANCK_WIRE_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/wire/v4"
+    PLANCK_WIRE_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/wire/v5"
 )
 
 # Startup identity tests also run directly without GoogleTest.

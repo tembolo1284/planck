@@ -83,6 +83,14 @@ void expect_message(const char* name, const T& message) {
 
 // ---- the values ----
 
+// A venue with a history, on its third start. Every byte differs, so a
+// field out of place or the wrong way round shows.
+VenueId venue() {
+    return VenueId{.history_high = 0x4142434445464748ULL,
+                   .history_low = 0x5152535455565758ULL,
+                   .generation = 3};
+}
+
 LoginAccepted login_accepted() {
     LoginAccepted message{};
     message.session_id = 0x0102;
@@ -91,6 +99,7 @@ LoginAccepted login_accepted() {
     message.next_report = 7;
     message.live_from = 9;
     message.last_client_order_id = 41;
+    message.venue = venue();
     return message;
 }
 
@@ -161,6 +170,9 @@ TEST(WireFixtures, LoginRequest) {
     message.token = 0x1112131415161718ULL;
     message.epoch = 0x2122232425262728ULL;
     message.next_report = 0x3132333435363738ULL;
+    // The client last saw the start before the one in login_accepted.
+    message.known = venue();
+    message.known.generation = 2;
     expect_message("login_request", message);
 }
 
@@ -247,7 +259,10 @@ TEST(WireFixtures, MarketDataMessages) {
 
 TEST(WireFixtures, MarketDataPacket) {
     Bytes bytes;
-    append(bytes, PacketHeader{.sequence = 1000, .count = 3, .stream_id = 2, .reserved = 0});
+    PacketHeader header{.sequence = 1000, .count = 3, .stream_id = 2};
+    EXPECT_EQ(header.version, kProtocolVersion);
+    header.venue = venue();
+    append(bytes, header);
     append(bytes, md_add_order());
     append(bytes, md_executed());
     append(bytes, md_deleted());
@@ -256,7 +271,9 @@ TEST(WireFixtures, MarketDataPacket) {
 
 TEST(WireFixtures, MarketDataHeartbeat) {
     Bytes bytes;
-    append(bytes, PacketHeader{.sequence = 1003, .count = 0, .stream_id = 2, .reserved = 0});
+    PacketHeader header{.sequence = 1003, .count = 0, .stream_id = 2};
+    header.venue = venue();
+    append(bytes, header);
     expect_fixture("md_heartbeat", bytes);
 }
 
@@ -267,6 +284,7 @@ SnapshotBegin snapshot_begin() {
     message.stream_id = 2;
     message.last_sequence = 0x0000'0102'0304'0506;
     message.orders = 2;
+    message.venue = venue();
     return message;
 }
 
@@ -295,6 +313,7 @@ TEST(WireFixtures, RecoveryAnswers) {
     replay.stream_id = 2;
     replay.first_sequence = 0x0000'0102'0304'0507;
     replay.count = 3;
+    replay.venue = venue();
     expect_message("replay_begin", replay);
 
     RecoveryRejected rejected{};

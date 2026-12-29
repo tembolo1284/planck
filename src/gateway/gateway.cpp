@@ -125,7 +125,7 @@ Status Gateway::init(const GatewayConfig& config) noexcept {
     };
     const std::size_t per_slot = whole_lines(kRxBufferBytes) + whole_lines(config.tx_buffer_bytes);
     const std::size_t history_bytes =
-        std::size_t{config.retain_reports} * config.retain_sessions * wire::kMaxMessageSize;
+        std::size_t{config.retain_reports} * config.retain_sessions * wire::kMaxReportSize;
     if (const Status status =
             arena_.init(kSlots * per_slot + whole_lines(history_bytes), sys::HugePages::Try);
         !ok(status)) {
@@ -613,7 +613,7 @@ std::byte* Gateway::held(core::SessionId session, std::uint64_t number) noexcept
     }
     const std::size_t index = std::size_t{history} * retain_reports_ +
                               static_cast<std::size_t>((number - 1) & (retain_reports_ - 1));
-    return history_ + index * wire::kMaxMessageSize;
+    return history_ + index * wire::kMaxReportSize;
 }
 
 void Gateway::rebuild(std::span<const engine::ReplayedReports* const> replayed) noexcept {
@@ -674,7 +674,7 @@ std::uint64_t Gateway::oldest_held(core::SessionId session) const noexcept {
 
 void Gateway::deliver(core::SessionId session, std::span<const std::byte> bytes) noexcept {
     PLANCK_EXPECT(session.raw() != 0);
-    PLANCK_EXPECT(bytes.size() >= sizeof(wire::MsgHeader) && bytes.size() <= wire::kMaxMessageSize);
+    PLANCK_EXPECT(bytes.size() >= sizeof(wire::MsgHeader) && bytes.size() <= wire::kMaxReportSize);
     const std::uint64_t number = next_report_[session.raw()];
     if (std::byte* const slot = held(session, number); slot != nullptr) {
         std::memcpy(slot, bytes.data(), bytes.size());
@@ -716,7 +716,7 @@ std::size_t Gateway::send_held() noexcept {
             PLANCK_ASSERT(slot != nullptr);
             wire::MsgHeader header;
             std::memcpy(&header, slot, sizeof(header));
-            PLANCK_ASSERT(header.length >= sizeof(header) && header.length <= wire::kMaxMessageSize);
+            PLANCK_ASSERT(header.length >= sizeof(header) && header.length <= wire::kMaxReportSize);
             if (header.length > tx_capacity_ - connection.tx_length) {
                 break;  // the rest on a later pass, once this much has gone
             }

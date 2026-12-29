@@ -66,7 +66,7 @@ struct GatewayConfig {
     // How many sessions can have reports held. The first that many to be
     // sent a report get the room, and the rest are treated as if
     // retain_reports were zero. Both zero or both not. Each held report
-    // costs wire::kMaxMessageSize bytes, set aside at init().
+    // costs wire::kMaxReportSize bytes, set aside at init().
     std::uint32_t retain_sessions = 0;
     // Names this run of the venue to clients. Report numbers mean nothing
     // across two runs, and this is how a client can tell. Zero: the time

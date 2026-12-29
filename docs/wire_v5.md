@@ -1,8 +1,8 @@
 # Wire v5: the venue says who it is
 
-Decided on 2026-12-29 as S-45. This is the decision. Nothing here is built
-yet: the code still speaks version 4, and [protocol.md](protocol.md)
-describes what the code does.
+Decided on 2026-12-29 as S-45. This is the decision, and the plan at the
+end says how much of it is built. [protocol.md](protocol.md) describes what
+the code does today.
 
 ## Why
 
@@ -142,7 +142,7 @@ venue says: a client, a feed subscriber, a standby, and the programs in
 
 | Step | Where | What | State |
 |-----:|-------|------|-------|
-| V1 | planck | `VenueId` in the wire types and both codecs, the feed header, login and recovery messages, version 5 fixtures, `planck-wire` 0.5.0 | next |
+| V1 | planck | `VenueId` in the wire types and both codecs, the feed header, login and recovery messages, version 5 fixtures, `planck-wire` 0.5.0 | C++ done: the layouts and the version 5 fixtures are in, with every identity still zero. `planck-wire` 0.5.0 is next. |
 | V2 | planck | The gateway, publisher, recovery service and the programs in `apps/` fill in and check the identity | |
 | V3 | planck | Replication link version 2, the standby keeps the identity, `--identity` with `--replicate`, the generation committed before any port opens | |
 | V4 | maxwell, pauli, faraday | The consumers move to version 5 and follow the rules above | |

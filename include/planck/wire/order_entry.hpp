@@ -51,6 +51,11 @@ struct LoginRequest {
     // the number means nothing to it: the client is then sent everything
     // held, as for 1.
     std::uint64_t next_report = 0;
+    // The venue the client means to reach: the history it expects and the
+    // highest generation of it that it has seen. All zero if it expects
+    // none in particular. A venue on another history, or one that has been
+    // replaced, refuses the login.
+    VenueId known{};
 };
 
 struct LoginAccepted {
@@ -72,6 +77,9 @@ struct LoginAccepted {
     // The highest client order id the venue has had from this session. A
     // NewOrder whose id is not above it is taken for a repeat and ignored.
     std::uint64_t last_client_order_id = 0;
+    // Who answered. A client that has seen a higher generation of this
+    // history, or expects another history, hangs up.
+    VenueId venue{};
 };
 
 struct LoginRejected {
@@ -183,13 +191,15 @@ struct CancelRejected {
 
 // The layout is the protocol. These pin it down so an accidental change to a
 // struct fails the build instead of silently breaking every client.
-static_assert(Message<LoginRequest> && sizeof(LoginRequest) == 40);
+static_assert(Message<LoginRequest> && sizeof(LoginRequest) == 64);
 static_assert(offsetof(LoginRequest, client_id) == 8 && offsetof(LoginRequest, token) == 16);
 static_assert(offsetof(LoginRequest, epoch) == 24 && offsetof(LoginRequest, next_report) == 32);
-static_assert(Message<LoginAccepted> && sizeof(LoginAccepted) == 40);
+static_assert(offsetof(LoginRequest, known) == 40);
+static_assert(Message<LoginAccepted> && sizeof(LoginAccepted) == 64);
 static_assert(offsetof(LoginAccepted, epoch) == 8 && offsetof(LoginAccepted, next_report) == 16);
 static_assert(offsetof(LoginAccepted, live_from) == 24);
 static_assert(offsetof(LoginAccepted, last_client_order_id) == 32);
+static_assert(offsetof(LoginAccepted, venue) == 40);
 static_assert(Message<LoginRejected> && sizeof(LoginRejected) == 8);
 static_assert(Message<Heartbeat> && sizeof(Heartbeat) == 4);
 static_assert(Message<Logout> && sizeof(Logout) == 4);
@@ -216,6 +226,11 @@ static_assert(offsetof(Canceled, order_id) == 8 && offsetof(Canceled, qty) == 16
 static_assert(offsetof(Canceled, timestamp) == 24);
 static_assert(Message<CancelRejected> && sizeof(CancelRejected) == 16);
 static_assert(offsetof(CancelRejected, order_id) == 8);
+
+// Every report fits a report slot. Only the login messages are larger.
+static_assert(sizeof(OrderAccepted) <= kMaxReportSize && sizeof(OrderRejected) <= kMaxReportSize);
+static_assert(sizeof(Executed) <= kMaxReportSize && sizeof(Canceled) <= kMaxReportSize);
+static_assert(sizeof(CancelRejected) <= kMaxReportSize);
 
 }  // namespace planck::wire
 

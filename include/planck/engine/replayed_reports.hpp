@@ -34,7 +34,7 @@ public:
         // session from several shards are put in order by this.
         std::uint64_t timestamp_ns = 0;
         std::uint16_t length = 0;
-        std::array<std::byte, wire::kMaxMessageSize> bytes{};
+        std::array<std::byte, wire::kMaxReportSize> bytes{};
     };
 
     ReplayedReports() noexcept = default;

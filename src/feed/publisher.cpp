@@ -259,7 +259,8 @@ std::size_t Publisher::serve_requests() noexcept {
                 stream = &streams_[s];
             }
         }
-        if (stream == nullptr || request.count == 0 || request.reserved != 0) {
+        if (stream == nullptr || request.count == 0 ||
+            request.version != wire::kProtocolVersion || request.reserved != 0) {
             ++stats_.retransmit_refused;
             continue;
         }

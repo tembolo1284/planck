@@ -63,6 +63,8 @@ struct SnapshotBegin {
     // How many MdAddOrder messages follow, before SnapshotEnd.
     std::uint32_t orders = 0;
     std::uint32_t reserved2 = 0;
+    // The venue whose books these are.
+    VenueId venue{};
 };
 
 // Says again what SnapshotBegin said, so a subscriber can tell that it has
@@ -86,6 +88,8 @@ struct ReplayBegin {
     std::uint64_t first_sequence = 0;
     std::uint32_t count = 0;
     std::uint32_t reserved2 = 0;
+    // The venue that kept these messages.
+    VenueId venue{};
 };
 
 struct RecoveryRejected {
@@ -101,13 +105,15 @@ static_assert(offsetof(SnapshotRequest, stream_id) == 6);
 static_assert(Message<ReplayRequest> && sizeof(ReplayRequest) == 24);
 static_assert(offsetof(ReplayRequest, stream_id) == 6);
 static_assert(offsetof(ReplayRequest, first_sequence) == 8 && offsetof(ReplayRequest, count) == 16);
-static_assert(Message<SnapshotBegin> && sizeof(SnapshotBegin) == 24);
+static_assert(Message<SnapshotBegin> && sizeof(SnapshotBegin) == 48);
 static_assert(offsetof(SnapshotBegin, stream_id) == 4);
 static_assert(offsetof(SnapshotBegin, last_sequence) == 8 && offsetof(SnapshotBegin, orders) == 16);
+static_assert(offsetof(SnapshotBegin, venue) == 24);
 static_assert(Message<SnapshotEnd> && sizeof(SnapshotEnd) == 16);
 static_assert(offsetof(SnapshotEnd, stream_id) == 4 && offsetof(SnapshotEnd, last_sequence) == 8);
-static_assert(Message<ReplayBegin> && sizeof(ReplayBegin) == 24);
+static_assert(Message<ReplayBegin> && sizeof(ReplayBegin) == 48);
 static_assert(offsetof(ReplayBegin, first_sequence) == 8 && offsetof(ReplayBegin, count) == 16);
+static_assert(offsetof(ReplayBegin, venue) == 24);
 static_assert(Message<RecoveryRejected> && sizeof(RecoveryRejected) == 8);
 static_assert(offsetof(RecoveryRejected, reason) == 4);
 

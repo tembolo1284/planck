@@ -363,7 +363,64 @@ TEST(WireRecovery, ARequestWithAReservedByteSetIsNotWellFormed) {
     request.reserved = 1;
     EXPECT_FALSE(well_formed(request));
     EXPECT_TRUE(well_formed(SnapshotRequest{}));
-    EXPECT_EQ(SnapshotRequest{}.protocol_version, 4);
+    EXPECT_EQ(SnapshotRequest{}.protocol_version, 5);
+}
+
+// ---- version 5: who the venue is ----
+
+TEST(WireVenueId, AGenerationBelongsToAHistory) {
+    const VenueId nobody{};
+    EXPECT_FALSE(nobody.managed());
+    EXPECT_TRUE(nobody.well_formed());
+
+    const VenueId adrift{.history_high = 0, .history_low = 0, .generation = 2};
+    EXPECT_FALSE(adrift.managed());
+    EXPECT_FALSE(adrift.well_formed()) << "a generation of no history";
+
+    const VenueId venue{.history_high = 7, .history_low = 0, .generation = 2};
+    EXPECT_TRUE(venue.managed());
+    EXPECT_TRUE(venue.well_formed());
+
+    VenueId later = venue;
+    later.generation = 3;
+    EXPECT_TRUE(venue.same_history(later));
+    EXPECT_NE(venue, later);
+
+    // The two halves are one id: a difference in either is another venue.
+    const VenueId other{.history_high = 0, .history_low = 7, .generation = 2};
+    EXPECT_TRUE(other.managed());
+    EXPECT_FALSE(venue.same_history(other));
+}
+
+TEST(WireVenueId, ALoginThatNamesAGenerationOfNoHistoryIsNotWellFormed) {
+    LoginRequest request{};
+    EXPECT_TRUE(well_formed(request)) << "expecting no venue in particular is allowed";
+    request.known.generation = 1;
+    EXPECT_FALSE(well_formed(request));
+    request.known.history_low = 9;
+    EXPECT_TRUE(well_formed(request));
+}
+
+TEST(WireVenueId, OnlyTheLoginMessagesOutgrowAReportSlot) {
+    EXPECT_EQ(kMaxReportSize, 48U);
+    EXPECT_EQ(kMaxMessageSize, 64U);
+    std::size_t largest_report = 0;
+    for (int value = 0; value < 256; ++value) {
+        const auto type = static_cast<MsgType>(value);
+        if (is_report(type)) {
+            largest_report = std::max(largest_report, message_size(type));
+        }
+    }
+    EXPECT_EQ(largest_report, kMaxReportSize);
+    EXPECT_GT(sizeof(LoginRequest), kMaxReportSize);
+    EXPECT_GT(sizeof(LoginAccepted), kMaxReportSize);
+}
+
+TEST(Names, LoginRejectReasons) {
+    EXPECT_EQ(to_string(LoginRejectReason::BadCredentials), "BadCredentials");
+    EXPECT_EQ(to_string(LoginRejectReason::WrongVenue), "WrongVenue");
+    EXPECT_EQ(to_string(LoginRejectReason::StaleVenue), "StaleVenue");
+    EXPECT_EQ(to_string(static_cast<LoginRejectReason>(kLoginRejectReasonCount)), "Unknown");
 }
 
 }  // namespace

@@ -386,7 +386,7 @@ TEST_F(RecoveryTest, WhatCannotBeAnsweredIsRefusedWithTheReason) {
     send(client, old_snapshot);
     EXPECT_EQ(read_reject(client), RecoveryRejectReason::UnsupportedVersion);
     wire::ReplayRequest old_replay;
-    old_replay.protocol_version = 5;
+    old_replay.protocol_version = 6;
     old_replay.stream_id = kStream;
     old_replay.first_sequence = last;
     old_replay.count = 1;

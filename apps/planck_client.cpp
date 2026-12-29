@@ -85,6 +85,10 @@ std::string_view text_of(wire::LoginRejectReason reason) noexcept {
             return "ServerFull";
         case wire::LoginRejectReason::BadSequence:
             return "BadSequence";
+        case wire::LoginRejectReason::WrongVenue:
+            return "WrongVenue";
+        case wire::LoginRejectReason::StaleVenue:
+            return "StaleVenue";
     }
     return "Unknown";
 }

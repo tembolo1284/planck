@@ -556,6 +556,7 @@ void Shard::emit_accepted(core::OrderId id) noexcept {
 
 template <wire::Message T>
 void Shard::report(core::SessionId session, const T& message) noexcept {
+    static_assert(sizeof(T) <= wire::kMaxReportSize);
     if (replaying_) [[unlikely]] {
         // The connection this was for ended with the last run. It goes on
         // no ring. Someone may be keeping it for when the client is back.

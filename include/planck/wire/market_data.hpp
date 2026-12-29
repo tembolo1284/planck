@@ -36,7 +36,14 @@ struct PacketHeader {
     std::uint16_t count = 0;
     // Which shard's stream this is.
     std::uint16_t stream_id = 0;
-    std::uint32_t reserved = 0;
+    // The protocol this datagram is written in. A subscriber drops one it
+    // does not speak. The header had no version before version 5.
+    std::uint16_t version = kProtocolVersion;
+    std::uint16_t reserved = 0;
+    // The venue that sent this. In a retransmit request, which is this
+    // same header sent the other way, the venue the subscriber follows, or
+    // all zero.
+    VenueId venue{};
 };
 
 struct MdAddOrder {
@@ -76,9 +83,11 @@ struct MdDeleted {
     std::uint64_t timestamp = 0;
 };
 
-static_assert(sizeof(PacketHeader) == 16 && alignof(PacketHeader) == 8);
+static_assert(sizeof(PacketHeader) == 40 && alignof(PacketHeader) == 8);
 static_assert(std::has_unique_object_representations_v<PacketHeader>);
 static_assert(offsetof(PacketHeader, count) == 8 && offsetof(PacketHeader, stream_id) == 10);
+static_assert(offsetof(PacketHeader, version) == 12 && offsetof(PacketHeader, reserved) == 14);
+static_assert(offsetof(PacketHeader, venue) == 16);
 
 static_assert(Message<MdAddOrder> && sizeof(MdAddOrder) == 32);
 static_assert(offsetof(MdAddOrder, symbol_id) == 4 && offsetof(MdAddOrder, side) == 6);

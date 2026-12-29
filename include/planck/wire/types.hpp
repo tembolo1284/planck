@@ -30,10 +30,50 @@ static_assert(std::endian::native == std::endian::little,
 // Version 4: a subscriber can ask over TCP for a snapshot of a stream's
 // books and for market data messages it missed. Nothing that existed
 // before changed.
-inline constexpr std::uint16_t kProtocolVersion = 4;
+// Version 5: the venue says who it is. A VenueId goes in every feed
+// datagram, in the login request and its answer, and at the head of every
+// snapshot and replay, and the feed header carries the version. See
+// docs/wire_v5.md.
+inline constexpr std::uint16_t kProtocolVersion = 5;
 
 // Largest message in the protocol. Buffers of this size hold any message.
-inline constexpr std::size_t kMaxMessageSize = 48;
+inline constexpr std::size_t kMaxMessageSize = 64;
+
+// Largest report: a message the venue numbers for a session, see
+// is_report(). The engine and the gateway keep reports in slots of this
+// size, so it does not grow because some other message did.
+inline constexpr std::size_t kMaxReportSize = 48;
+
+// Who a venue is: which history it writes, and which start of that history
+// this is. Both come from venue.identity (docs/venue_identity.md). All zero
+// is an unmanaged venue, one started without --identity.
+//
+// Whoever accepts what a venue says compares these. Another history is
+// another venue. The same history with a lower generation is a venue that
+// has been replaced and does not know it.
+struct VenueId {
+    std::uint64_t history_high = 0;
+    std::uint64_t history_low = 0;
+    std::uint64_t generation = 0;
+
+    // False for an unmanaged venue, and for "no venue in particular".
+    [[nodiscard]] constexpr bool managed() const noexcept {
+        return (history_high | history_low) != 0;
+    }
+    [[nodiscard]] constexpr bool same_history(const VenueId& other) const noexcept {
+        return history_high == other.history_high && history_low == other.history_low;
+    }
+    // A generation belongs to a history. Without one it must be zero.
+    [[nodiscard]] constexpr bool well_formed() const noexcept {
+        return managed() || generation == 0;
+    }
+
+    friend constexpr bool operator==(const VenueId&, const VenueId&) noexcept = default;
+};
+
+static_assert(sizeof(VenueId) == 24 && alignof(VenueId) == 8);
+static_assert(std::is_trivially_copyable_v<VenueId> && std::is_standard_layout_v<VenueId>);
+static_assert(std::has_unique_object_representations_v<VenueId>);
 
 enum class MsgType : std::uint8_t {
     None = 0x00,
@@ -148,7 +188,13 @@ enum class LoginRejectReason : std::uint8_t {
     ServerFull = 3,
     // The client asked for reports from a number the venue has not reached.
     BadSequence = 4,
+    // The client expects another history: this is not the venue it wants.
+    WrongVenue = 5,
+    // The client has seen a later generation of this history. This venue
+    // has been replaced.
+    StaleVenue = 6,
 };
+inline constexpr std::size_t kLoginRejectReasonCount = 7;
 
 // A struct that can go on the wire as is: starts with a MsgHeader, names its
 // own type code, and has no padding bytes that could leak stale memory.
@@ -165,6 +211,7 @@ concept Message = std::is_trivially_copyable_v<T> && std::is_standard_layout_v<T
 [[nodiscard]] std::string_view to_string(MsgType type) noexcept;
 [[nodiscard]] std::string_view to_string(RejectCode code) noexcept;
 [[nodiscard]] std::string_view to_string(RecoveryRejectReason reason) noexcept;
+[[nodiscard]] std::string_view to_string(LoginRejectReason reason) noexcept;
 
 }  // namespace planck::wire
 

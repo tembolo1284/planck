@@ -123,8 +123,8 @@ TEST_F(BookImageTest, AnEmptyStreamHasAnEmptySnapshot) {
     EXPECT_EQ(got.begin.orders, 0U);
     EXPECT_EQ(got.end.stream_id, 5);
     EXPECT_EQ(got.end.last_sequence, 0U);
-    EXPECT_EQ(BookImage::snapshot_bytes(0), 40U);
-    EXPECT_EQ(BookImage::snapshot_bytes(3), 40U + 3 * 32U);
+    EXPECT_EQ(BookImage::snapshot_bytes(0), 64U);
+    EXPECT_EQ(BookImage::snapshot_bytes(3), 64U + 3 * 32U);
 }
 
 TEST_F(BookImageTest, ASnapshotListsRestingOrdersOldestFirstWithWhatIsOpen) {
