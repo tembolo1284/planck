@@ -98,6 +98,7 @@ own four rings.
 | [testing.md](docs/testing.md) | Run tests, understand what they prove, add your own |
 | [architecture.md](docs/architecture.md) | Understand the design, module by module |
 | [protocol.md](docs/protocol.md) | Write a client, a feed handler or a journal reader, in C++, Rust or anything else |
+| [wire_v5.md](docs/wire_v5.md) | See what wire version 5 changes and why, before it is built |
 | [operations.md](docs/operations.md) | Run the venue: flags, pinning, restart, counters |
 | [c_api.md](docs/c_api.md) | Use the engine from C, Python or anything with an FFI |
 | [benchmarks.md](docs/benchmarks.md) | Measure it, and read the numbers correctly |

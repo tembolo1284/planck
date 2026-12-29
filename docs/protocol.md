@@ -9,6 +9,7 @@ and offset given here.
 ## Common rules
 
 - Protocol version 4. A client that logs in with any other is refused.
+  Version 5 is decided and not yet built: [wire_v5.md](wire_v5.md).
 - Every integer is little-endian. There is no padding inside a message.
 - Reserved bytes must be zero when sent. The venue rejects a client message
   whose reserved bytes are not zero.
