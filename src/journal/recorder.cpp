@@ -51,7 +51,9 @@ Status Recorder::init(const RecorderConfig& config) noexcept {
         }
         // What the file already holds is what the shard was rebuilt from.
         // Make sure of it, and say so: the shard's consumers may now tell
-        // the world about anything up to here.
+        // the world about anything up to here. A replay has said so
+        // already, command by command (F-45), so after one this changes
+        // nothing.
         if (const Status status = stream.writer.sync(); !ok(status)) {
             return status;
         }

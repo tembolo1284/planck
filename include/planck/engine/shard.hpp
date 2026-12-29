@@ -145,6 +145,11 @@ public:
     // feed sees the same stream again. Nothing is reported to sessions,
     // which no longer exist, and nothing is journaled a second time.
     //
+    // A replayed command is committed by definition: it was read from the
+    // journal. durable() and replicated() are moved to its sequence before
+    // it is handled, so a consumer that holds output back until its
+    // command is committed lets the replayed stream through (F-45).
+    //
     // Returns false, without having started on this command, if an earlier
     // one is not finished: its output is still waiting for room in a ring.
     // Let the consumers run and call again. Only the shard's own thread may
@@ -182,21 +187,25 @@ public:
     // The sequence of the last command known to be safe on disk. Reports
     // and market events carry the sequence of the command that caused them
     // (see durable_by), so a consumer can hold each one back until this
-    // has reached it. Zero until a recorder says otherwise.
+    // has reached it. Zero until a replay or a recorder says otherwise.
     [[nodiscard]] std::uint64_t durable() const noexcept {
         return durable_.load(std::memory_order_acquire);
     }
-    // Any thread, but only one: the recorder. Never goes back.
+    // Any thread, but only one at a time: try_replay() on the shard's own
+    // thread before the venue goes live, the recorder after. Never goes
+    // back.
     void note_durable(std::uint64_t sequence) noexcept {
         PLANCK_EXPECT(sequence >= durable_.load(std::memory_order_relaxed));
         durable_.store(sequence, std::memory_order_release);
     }
     // The sequence of the last command a standby is known to hold (S-44).
-    // Zero until whoever sends the journal to a standby says otherwise.
+    // Zero until a replay, or whoever sends the journal to a standby, says
+    // otherwise.
     [[nodiscard]] std::uint64_t replicated() const noexcept {
         return replicated_.load(std::memory_order_acquire);
     }
-    // Any thread, but only one: the replication sender. Never goes back.
+    // Any thread, but only one at a time: try_replay() before the venue
+    // goes live, the replication sender after. Never goes back.
     void note_replicated(std::uint64_t sequence) noexcept {
         PLANCK_EXPECT(sequence >= replicated_.load(std::memory_order_relaxed));
         replicated_.store(sequence, std::memory_order_release);

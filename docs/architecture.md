@@ -228,7 +228,10 @@ what travels on the rings.
   idle.
 - **`try_replay()`** carries out one journaled command with its original
   timestamp. It publishes market data as usual, reports to nobody, and does
-  not journal again.
+  not journal again. It marks the command durable and replicated before
+  handling it, because the journal already holds it. A publisher that holds
+  events back until they are committed therefore lets the replayed stream
+  through with no recorder running (F-45).
 
 **Commands.** Four kinds: a new order, a cancel, one session closed, all
 sessions closed. The last two come from the gateway, never from a client.
@@ -609,6 +612,9 @@ Order matters, and `apps/planckd.cpp` is the reference.
 2. The publisher starts. It must be running before replay, because replay
    publishes market data and something has to drain it.
 3. Each shard replays its journal, if there is one, on its own thread.
+   Replayed commands count as committed, so a venue that holds its output
+   (`--durable`, `--wait-for-standby`) publishes the rebuilt stream without
+   waiting for step 4 (F-45).
 4. The recorder starts. It checks that each journal's next sequence number
    is the one its shard will produce.
 5. The gateway starts. Its first act is to tell every shard that all

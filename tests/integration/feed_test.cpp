@@ -96,6 +96,47 @@ protected:
         }
     }
 
+    // Replay more market events than the shard's market ring holds, the way
+    // a restart does: on this thread, with no recorder and no replication
+    // sender running, and with the publisher given a turn whenever the
+    // shard has to wait for room. Orders cross in pairs, so the book stays
+    // small however long the replay is.
+    void replay_past_the_market_ring() {
+        const std::uint64_t ring = test::small_shard().market_ring_capacity;
+        const std::uint64_t commands = ring + (ring / 2);
+        // A wait the publisher cannot end in this many turns never ends.
+        const std::uint32_t patience = 1000;
+        for (std::uint64_t i = 0; i < commands; ++i) {
+            const bool buy = (i % 2) == 0;
+            const std::uint16_t session = buy ? 1 : 2;
+            const Side side = buy ? Side::Buy : Side::Sell;
+            const engine::Command command = new_order(session, 3, side, 950, 1, next_id_++);
+            std::uint32_t waited = 0;
+            while (!shard_->try_replay(command, 1000 + i)) {
+                static_cast<void>(publisher_->poll());
+                ++waited;
+                ASSERT_LT(waited, patience)
+                    << "replay stuck at command " << i
+                    << ": its events are held for a commit mark that nothing moves";
+            }
+        }
+        std::uint32_t waited = 0;
+        while (!shard_->try_finish()) {
+            static_cast<void>(publisher_->poll());
+            ++waited;
+            ASSERT_LT(waited, patience);
+        }
+        while (publisher_->poll() != 0) {
+        }
+        EXPECT_EQ(shard_->sequence(), commands);
+        EXPECT_GE(publisher_->stats().messages, commands)
+            << "replayed events were held back";
+        std::uint64_t left = 0;
+        shard_->market().drain(1U << 20,
+                               [&left](const engine::MarketEvent&) noexcept { ++left; });
+        EXPECT_EQ(left, 0U) << "replayed events were left in the ring";
+    }
+
     // Every datagram the publisher has put on the live stream since the last
     // call. Loopback delivery is quick but not instant, and on a busy machine
     // it can trail the send by milliseconds. So this does not guess how long
@@ -263,6 +304,28 @@ TEST_F(FeedTest, WithAStandbyToWaitForNothingIsPublishedBeforeTheStandbyHasItsCo
     while (publisher_->poll() != 0) {
     }
     EXPECT_EQ(publisher_->stats().messages, 3U);
+}
+
+// F-45. A venue started with --durable replays its journal before its
+// recorder starts. The replayed stream must not wait for that recorder.
+TEST_F(FeedTest, WithHoldingAReplayIsPublishedWithNoRecorderRunning) {
+    journal_ring_ = 1U << 10;
+    PublisherConfig config;
+    config.hold_until_durable = true;
+    start(config);
+
+    replay_past_the_market_ring();
+}
+
+// F-45, for --wait-for-standby: nor for a replication sender.
+TEST_F(FeedTest, WithAStandbyToWaitForAReplayIsPublishedWithNoSenderRunning) {
+    journal_ring_ = 1U << 10;
+    PublisherConfig config;
+    config.hold_until_durable = true;
+    start(config);
+    shard_->set_commit_rule(false, true);
+
+    replay_past_the_market_ring();
 }
 
 TEST_F(FeedTest, WithHoldingNothingIsPublishedBeforeItsCommandIsOnDisk) {

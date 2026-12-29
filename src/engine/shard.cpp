@@ -265,6 +265,14 @@ bool Shard::try_replay(const Command& command, std::uint64_t timestamp_ns) noexc
         ++stats_.stalls;
         return false;
     }
+    // What is replayed came out of the journal, and nobody is waiting to
+    // hear about it. Say so before the command's output is staged: there
+    // is no recorder and no replication sender yet to move these marks,
+    // and a consumer that holds output back until its command is
+    // committed would wait for them for ever (F-45).
+    const std::uint64_t replayed = sequence_ + 1;
+    note_durable(replayed);
+    note_replicated(replayed);
     replaying_ = true;
     handle(command, timestamp_ns);
     replaying_ = false;

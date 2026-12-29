@@ -479,6 +479,54 @@ TEST_F(ShardTest, ReplayWaitsForRoomAndLosesNothing) {
     EXPECT_EQ(events, accepted + 1);
 }
 
+// F-45. A restart replays the journal before any recorder or replication
+// sender runs, so the replay itself has to say its commands are committed.
+TEST_F(ShardTest, AReplayedCommandIsCommittedBeforeItsOutputIsStaged) {
+    ShardConfig config = small_shard();
+    config.journal_ring_capacity = 1U << 10;
+    start(config);
+    // The strictest rule: the disk and a standby must both have a command.
+    shard_->set_commit_rule(true, true);
+    ASSERT_EQ(shard_->durable(), 0U);
+    ASSERT_EQ(shard_->replicated(), 0U);
+
+    for (std::uint64_t i = 1; i <= 50; ++i) {
+        const Side side = ((i % 2) == 0) ? Side::Sell : Side::Buy;
+        ASSERT_TRUE(shard_->try_replay(new_order(1, 3, side, 950, 1, i), 1000 + i));
+        ASSERT_EQ(shard_->sequence(), i);
+        EXPECT_EQ(shard_->durable(), i);
+        EXPECT_EQ(shard_->replicated(), i);
+        EXPECT_EQ(shard_->committed(), i);
+        market_.clear();
+        collect();
+        ASSERT_FALSE(market_.empty());
+        for (const MarketEvent& event : market_) {
+            EXPECT_TRUE(engine::durable_by(event.commit, shard_->committed()))
+                << "a replayed event would be held back from the feed";
+        }
+    }
+}
+
+TEST_F(ShardTest, AReplayThatHasToWaitCommitsNothing) {
+    ShardConfig config = small_shard();
+    config.market_ring_capacity = static_cast<std::uint32_t>(Shard::kStageCapacity);
+    config.journal_ring_capacity = 1U << 10;
+    start(config);
+
+    // Nobody drains the market ring, so the replay stops when it is full.
+    std::uint64_t accepted = 0;
+    for (std::uint64_t i = 1; i <= 200; ++i) {
+        if (!shard_->try_replay(new_order(1, 3, Side::Buy, 950, 1, i), 1000 + i)) {
+            break;
+        }
+        ++accepted;
+    }
+    ASSERT_LT(accepted, 200U) << "replay ran on with nowhere to put its output";
+    EXPECT_EQ(shard_->sequence(), accepted);
+    EXPECT_EQ(shard_->durable(), accepted) << "a refused command was called committed";
+    EXPECT_EQ(shard_->replicated(), accepted);
+}
+
 TEST_F(ShardTest, CountsWhatItDid) {
     const std::uint64_t id = rest(1, Side::Buy, 1000, 10);
     submit(new_order(2, 3, Side::Sell, 1000, 4, 1));
