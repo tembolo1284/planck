@@ -50,17 +50,26 @@ pub use recovery::{
 };
 pub use types::{
     CancelReason, Liquidity, LoginRejectReason, MsgType, OrderType, RecoveryRejectReason,
-    RejectCode, Side, TimeInForce,
+    RejectCode, Side, TimeInForce, VenueId,
 };
 
-/// `wire::kProtocolVersion`. A venue refuses a login that names another.
-pub const PROTOCOL_VERSION: u16 = 4;
+/// `wire::kProtocolVersion`. A venue refuses a login that names another,
+/// and a subscriber drops a datagram that carries another.
+///
+/// Version 5 put the venue's identity on the wire: a [`VenueId`] and an
+/// epoch in every datagram, at login and at the head of every recovery
+/// answer. `docs/wire_v5.md` says what a consumer must do with them.
+pub const PROTOCOL_VERSION: u16 = 5;
 
 /// Size of the header every message starts with.
 pub const HEADER_SIZE: usize = 4;
 
 /// The largest message. A buffer of this size holds any one of them.
-pub const MAX_MESSAGE_SIZE: usize = 48;
+pub const MAX_MESSAGE_SIZE: usize = 64;
+
+/// The largest report: a message the venue numbers for a session. Only
+/// the two login messages are larger.
+pub const MAX_REPORT_SIZE: usize = 48;
 
 /// The largest market data datagram a venue sends.
 pub const MAX_DATAGRAM_SIZE: usize = 1400;

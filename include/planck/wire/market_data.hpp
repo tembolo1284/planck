@@ -44,6 +44,12 @@ struct PacketHeader {
     // same header sent the other way, the venue the subscriber follows, or
     // all zero.
     VenueId venue{};
+    // The name of this start of the venue, the number LoginAccepted calls
+    // its epoch. A venue and an epoch together name one start and no
+    // other, which is what tells apart two venues started from one copy
+    // of an identity. Zero in a request that follows no start in
+    // particular.
+    std::uint64_t epoch = 0;
 };
 
 struct MdAddOrder {
@@ -83,11 +89,11 @@ struct MdDeleted {
     std::uint64_t timestamp = 0;
 };
 
-static_assert(sizeof(PacketHeader) == 40 && alignof(PacketHeader) == 8);
+static_assert(sizeof(PacketHeader) == 48 && alignof(PacketHeader) == 8);
 static_assert(std::has_unique_object_representations_v<PacketHeader>);
 static_assert(offsetof(PacketHeader, count) == 8 && offsetof(PacketHeader, stream_id) == 10);
 static_assert(offsetof(PacketHeader, version) == 12 && offsetof(PacketHeader, reserved) == 14);
-static_assert(offsetof(PacketHeader, venue) == 16);
+static_assert(offsetof(PacketHeader, venue) == 16 && offsetof(PacketHeader, epoch) == 40);
 
 static_assert(Message<MdAddOrder> && sizeof(MdAddOrder) == 32);
 static_assert(offsetof(MdAddOrder, symbol_id) == 4 && offsetof(MdAddOrder, side) == 6);

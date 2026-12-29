@@ -32,8 +32,8 @@ static_assert(std::endian::native == std::endian::little,
 // before changed.
 // Version 5: the venue says who it is. A VenueId goes in every feed
 // datagram, in the login request and its answer, and at the head of every
-// snapshot and replay, and the feed header carries the version. See
-// docs/wire_v5.md.
+// snapshot and replay, with the epoch beside it wherever it was not
+// already, and the feed header carries the version. See docs/wire_v5.md.
 inline constexpr std::uint16_t kProtocolVersion = 5;
 
 // Largest message in the protocol. Buffers of this size hold any message.
@@ -193,8 +193,12 @@ enum class LoginRejectReason : std::uint8_t {
     // The client has seen a later generation of this history. This venue
     // has been replaced.
     StaleVenue = 6,
+    // The client follows this history and this generation under another
+    // epoch. Two venues were started from one copy of the files, and this
+    // is not the one the client knows.
+    TwinVenue = 7,
 };
-inline constexpr std::size_t kLoginRejectReasonCount = 7;
+inline constexpr std::size_t kLoginRejectReasonCount = 8;
 
 // A struct that can go on the wire as is: starts with a MsgHeader, names its
 // own type code, and has no padding bytes that could leak stale memory.

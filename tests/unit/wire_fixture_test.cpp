@@ -91,6 +91,9 @@ VenueId venue() {
                    .generation = 3};
 }
 
+// The name of that start. The same number is the epoch in login_accepted.
+constexpr std::uint64_t kStart = 0x2122232425262728ULL;
+
 LoginAccepted login_accepted() {
     LoginAccepted message{};
     message.session_id = 0x0102;
@@ -262,6 +265,7 @@ TEST(WireFixtures, MarketDataPacket) {
     PacketHeader header{.sequence = 1000, .count = 3, .stream_id = 2};
     EXPECT_EQ(header.version, kProtocolVersion);
     header.venue = venue();
+    header.epoch = kStart;
     append(bytes, header);
     append(bytes, md_add_order());
     append(bytes, md_executed());
@@ -273,6 +277,7 @@ TEST(WireFixtures, MarketDataHeartbeat) {
     Bytes bytes;
     PacketHeader header{.sequence = 1003, .count = 0, .stream_id = 2};
     header.venue = venue();
+    header.epoch = kStart;
     append(bytes, header);
     expect_fixture("md_heartbeat", bytes);
 }
@@ -285,6 +290,7 @@ SnapshotBegin snapshot_begin() {
     message.last_sequence = 0x0000'0102'0304'0506;
     message.orders = 2;
     message.venue = venue();
+    message.epoch = kStart;
     return message;
 }
 
@@ -314,6 +320,7 @@ TEST(WireFixtures, RecoveryAnswers) {
     replay.first_sequence = 0x0000'0102'0304'0507;
     replay.count = 3;
     replay.venue = venue();
+    replay.epoch = kStart;
     expect_message("replay_begin", replay);
 
     RecoveryRejected rejected{};

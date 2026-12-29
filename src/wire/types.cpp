@@ -112,6 +112,8 @@ std::string_view to_string(LoginRejectReason reason) noexcept {
             return "WrongVenue";
         case LoginRejectReason::StaleVenue:
             return "StaleVenue";
+        case LoginRejectReason::TwinVenue:
+            return "TwinVenue";
     }
     return "Unknown";
 }

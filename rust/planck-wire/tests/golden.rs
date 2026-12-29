@@ -1,6 +1,6 @@
 //! The wire format, checked against bytes the C++ code produced.
 //!
-//! The files under `tests/fixtures/wire/v4/` at the top of the repository
+//! The files under `tests/fixtures/wire/v5/` at the top of the repository
 //! are written by `tests/unit/wire_fixture_test.cpp`, which also checks
 //! on every run that the C++ structs still produce them. The values here
 //! repeat the ones in that file. Each test proves both directions: the
@@ -14,16 +14,25 @@ use planck_wire::{
     LoginAccepted, LoginRejectReason, LoginRejected, LoginRequest, Logout, MdAddOrder, MdDeleted,
     MdExecuted, MdMessage, Message, NewOrder, OrderAccepted, OrderRejected, OrderType, Packet,
     PacketHeader, RecoveryMessage, RecoveryRejectReason, RecoveryRejected, RejectCode, ReplayBegin,
-    ReplayRequest, Side, SnapshotBegin, SnapshotEnd, SnapshotRequest, TimeInForce, VenueMessage,
-    next_frame,
+    ReplayRequest, Side, SnapshotBegin, SnapshotEnd, SnapshotRequest, TimeInForce, VenueId,
+    VenueMessage, next_frame,
 };
 
 const ORDER_ID: u64 = 0x0001_0000_0000_0007;
 const RESTING_ID: u64 = 0x0001_0000_0000_0008;
 const T0: u64 = 1_700_000_000_000_000_000;
 
+/// A venue with a history, on its third start, and the name of that
+/// start. Every byte differs, so a field out of place shows.
+const VENUE: VenueId = VenueId {
+    history_high: 0x4142_4344_4546_4748,
+    history_low: 0x5152_5354_5556_5758,
+    generation: 3,
+};
+const START: u64 = 0x2122_2324_2526_2728;
+
 fn fixture_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/wire/v4")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/wire/v5")
 }
 
 fn fixture(name: &str) -> Vec<u8> {
@@ -90,10 +99,11 @@ fn login_accepted() -> LoginAccepted {
     LoginAccepted {
         session_id: 0x0102,
         idle_timeout_ms: 5000,
-        epoch: 0x2122_2324_2526_2728,
+        epoch: START,
         next_report: 7,
         live_from: 9,
         last_client_order_id: 41,
+        venue: VENUE,
     }
 }
 
@@ -165,9 +175,14 @@ fn login_request() {
         &LoginRequest::resuming(
             0x0102_0304,
             0x1112_1314_1516_1718,
-            0x2122_2324_2526_2728,
+            START,
             0x3132_3334_3536_3738,
-        ),
+        )
+        // The client last saw the start before the one in login_accepted.
+        .expecting(VenueId {
+            generation: 2,
+            ..VENUE
+        }),
     );
 }
 
@@ -292,6 +307,8 @@ fn market_data_packet() {
         sequence: 1000,
         count: 3,
         stream_id: 2,
+        venue: VENUE,
+        epoch: START,
     };
     assert_eq!(packet.header, header);
     assert_eq!(header.to_bytes(), bytes[..PacketHeader::SIZE]);
@@ -314,6 +331,8 @@ fn market_data_heartbeat() {
     assert!(packet.header.is_heartbeat());
     assert_eq!(packet.header.sequence, 1003);
     assert_eq!(packet.header.stream_id, 2);
+    assert_eq!(packet.header.venue, VENUE);
+    assert_eq!(packet.header.epoch, START);
     assert_eq!(packet.messages().count(), 0);
     assert_eq!(packet.header.to_bytes().as_slice(), bytes);
 }
@@ -327,6 +346,8 @@ fn snapshot_begin() -> SnapshotBegin {
         stream_id: 2,
         last_sequence: SNAPSHOT_AT,
         orders: 2,
+        venue: VENUE,
+        epoch: START,
     }
 }
 
@@ -356,6 +377,8 @@ fn recovery_answers() {
             stream_id: 2,
             first_sequence: SNAPSHOT_AT + 1,
             count: 3,
+            venue: VENUE,
+            epoch: START,
         },
     );
     check(

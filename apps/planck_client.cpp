@@ -89,6 +89,8 @@ std::string_view text_of(wire::LoginRejectReason reason) noexcept {
             return "WrongVenue";
         case wire::LoginRejectReason::StaleVenue:
             return "StaleVenue";
+        case wire::LoginRejectReason::TwinVenue:
+            return "TwinVenue";
     }
     return "Unknown";
 }

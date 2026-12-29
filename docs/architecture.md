@@ -642,7 +642,8 @@ when the shards stop get no answer (W-61).
 | Price band | 64 to 262,144 ticks, a power of two | `OrderBook` |
 | Price | signed 32-bit ticks | `core::Price` |
 | Quantity | unsigned 32-bit | `core::Qty` |
-| Largest wire message | 48 bytes | `wire::kMaxMessageSize` |
+| Largest wire message | 64 bytes | `wire::kMaxMessageSize` |
+| Largest report | 48 bytes | `wire::kMaxReportSize` |
 | Largest datagram | 1400 bytes | `wire::kMaxDatagramSize` |
 | Feed history per stream | 65,536 messages by default | `PublisherConfig` |
 

@@ -420,6 +420,12 @@ TEST(Names, LoginRejectReasons) {
     EXPECT_EQ(to_string(LoginRejectReason::BadCredentials), "BadCredentials");
     EXPECT_EQ(to_string(LoginRejectReason::WrongVenue), "WrongVenue");
     EXPECT_EQ(to_string(LoginRejectReason::StaleVenue), "StaleVenue");
+    EXPECT_EQ(to_string(LoginRejectReason::TwinVenue), "TwinVenue");
+    // Three refusals about the venue's identity, three codes: whoever is
+    // refused can tell which it was.
+    EXPECT_EQ(static_cast<int>(LoginRejectReason::WrongVenue), 5);
+    EXPECT_EQ(static_cast<int>(LoginRejectReason::StaleVenue), 6);
+    EXPECT_EQ(static_cast<int>(LoginRejectReason::TwinVenue), 7);
     EXPECT_EQ(to_string(static_cast<LoginRejectReason>(kLoginRejectReasonCount)), "Unknown");
 }
 

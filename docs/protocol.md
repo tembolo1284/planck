@@ -12,7 +12,8 @@ and offset given here.
   Version 5 put the venue's identity on the wire: [wire_v5.md](wire_v5.md)
   says why, and what whoever reads it must do with it. The layouts are in
   place. The venue does not fill the identity in or check it yet, so every
-  `VenueId` below is all zero for now (step V2 there).
+  `VenueId` below is all zero for now, and so is the epoch beside it in
+  the feed and recovery headers (step V2 there).
 - Every integer is little-endian. There is no padding inside a message.
 - Reserved bytes must be zero when sent. The venue rejects a client message
   whose reserved bytes are not zero.
@@ -44,6 +45,12 @@ All zero is an unmanaged venue, one started without `--identity`, or "no
 venue in particular" where a client or subscriber fills it in. A generation
 with no history is malformed. Another history is another venue. The same
 history with a lower generation is a venue that has been replaced.
+
+An epoch travels beside every `VenueId`: the 8-byte number `LoginAccepted`
+has always carried, random and new at every start. History, generation and
+epoch together name one start of one venue and no other. The same history
+and generation under another epoch is a twin, a second venue started from
+a copy of the first one's files.
 
 ## Order entry (TCP)
 
@@ -286,7 +293,7 @@ Nobody answers it.
 
 | Offset | Size | Field | Meaning |
 |-------:|-----:|-------|---------|
-| 4 | 1 | `reason` | 0 bad credentials, 1 already logged in, 2 unsupported version, 3 server full (defined, not sent today), 4 bad sequence: `next_report` is above any report that exists, 5 wrong venue: you expect another history, 6 stale venue: you have seen a later generation of this one (5 and 6 are defined, not sent yet) |
+| 4 | 1 | `reason` | 0 bad credentials, 1 already logged in, 2 unsupported version, 3 server full (defined, not sent today), 4 bad sequence: `next_report` is above any report that exists, 5 wrong venue: you expect another history, 6 stale venue: you have seen a later generation of this one, 7 twin venue: you follow this history and generation under another epoch (5 to 7 are defined, not sent yet) |
 | 5 | 3 | reserved | |
 
 Bad credentials covers a client id of zero or above 65,535, a client that
@@ -382,7 +389,7 @@ PORT + N. The address may be a multicast group or a plain address.
 
 ### Datagram
 
-Each datagram is a 40-byte packet header followed by `count` whole messages,
+Each datagram is a 48-byte packet header followed by `count` whole messages,
 in the common message format. A datagram is at most 1400 bytes.
 
 | Offset | Size | Field | Meaning |
@@ -393,6 +400,7 @@ in the common message format. A datagram is at most 1400 bytes.
 | 12 | 2 | `version` | 5. Drop a datagram in a version you do not speak. |
 | 14 | 2 | reserved | |
 | 16 | 24 | `venue` | A `VenueId`: the venue that sent this |
+| 40 | 8 | `epoch` | Which start of that venue: the epoch its `LoginAccepted` carries |
 
 A **heartbeat** has `count` zero, and `sequence` is the number the next real
 message will carry. One is sent after a second of silence. If it names a
@@ -452,7 +460,7 @@ for a snapshot: see "Market data recovery" below.
 
 ### Recovering a gap
 
-Send one 40-byte packet header, as a UDP datagram, to the venue's retransmit
+Send one 48-byte packet header, as a UDP datagram, to the venue's retransmit
 port (`planckd --retransmit`, default 30000):
 
 | Field | Set to |
@@ -462,6 +470,7 @@ port (`planckd --retransmit`, default 30000):
 | `stream_id` | The stream |
 | `version` | 5. A request in another version is not answered. |
 | `venue` | The venue you follow, or all zero |
+| `epoch` | The start you follow, or zero |
 
 The venue sends the messages, in ordinary datagrams, to the address the
 request came from. It answers nothing if the range is older than its
@@ -613,7 +622,7 @@ has no options for them yet (W-113).
 | 16 | 4 | `count` | How many |
 | 20 | 4 | reserved | 0 |
 
-**SnapshotBegin**, type 0x52, 48 bytes
+**SnapshotBegin**, type 0x52, 56 bytes
 
 | Offset | Size | Field | Meaning |
 |-------:|-----:|-------|---------|
@@ -623,6 +632,7 @@ has no options for them yet (W-113).
 | 16 | 4 | `orders` | How many `MdAddOrder` messages follow, before `SnapshotEnd` |
 | 20 | 4 | reserved | 0 |
 | 24 | 24 | `venue` | A `VenueId`: the venue whose books these are |
+| 48 | 8 | `epoch` | Which start of that venue |
 
 **SnapshotEnd**, type 0x53, 16 bytes
 
@@ -632,7 +642,7 @@ has no options for them yet (W-113).
 | 6 | 2 | reserved | 0 |
 | 8 | 8 | `last_sequence` | As in `SnapshotBegin` |
 
-**ReplayBegin**, type 0x54, 48 bytes
+**ReplayBegin**, type 0x54, 56 bytes
 
 | Offset | Size | Field | Meaning |
 |-------:|-----:|-------|---------|
@@ -642,6 +652,7 @@ has no options for them yet (W-113).
 | 16 | 4 | `count` | How many follow. Can be fewer than you asked for. |
 | 20 | 4 | reserved | 0 |
 | 24 | 24 | `venue` | A `VenueId`: the venue that kept these messages |
+| 48 | 8 | `epoch` | Which start of that venue |
 
 **RecoveryRejected**, type 0x55, 8 bytes
 
@@ -652,7 +663,7 @@ has no options for them yet (W-113).
 
 | Reason | Name | Meaning |
 |-------:|------|---------|
-| 0 | UnsupportedVersion | Not protocol version 4 |
+| 0 | UnsupportedVersion | Not protocol version 5 |
 | 1 | UnknownStream | The venue has no such stream |
 | 2 | TooOld | The messages are no longer held. Take a snapshot. |
 | 3 | TooMany | More than the service gives for one request. Ask for fewer. |
@@ -744,9 +755,9 @@ in. It does not, because one number for the whole protocol is simpler to
 reason about than one per connection type.
 
 It went to version 5 when the venue's identity went on the wire (S-45,
-[wire_v5.md](wire_v5.md)). The feed header grew from 16 bytes to 40 and
+[wire_v5.md](wire_v5.md)). The feed header grew from 16 bytes to 48 and
 gained a version of its own, the two login messages grew to 64, and the
-two messages that begin a recovery answer grew to 48. The largest report
+two messages that begin a recovery answer grew to 56. The largest report
 is still 48 bytes: `wire::kMaxReportSize` now says so apart from
 `wire::kMaxMessageSize`, because the engine and the gateway keep reports in
 slots of that size.
@@ -757,6 +768,7 @@ the format means a new directory, new files and both codecs in the same
 commit.
 
 Version 5 is the one time that rule was bent, to keep the change small
-enough to review: the C++ codec moved first. Until `planck-wire` 0.5.0
-follows in the next commit, the Rust codec still speaks version 4 and
-reads `tests/fixtures/wire/v4/`.
+enough to review: the C++ codec moved first, in `a87229e`, and for two
+commits the Rust codec still spoke version 4. `planck-wire` 0.5.0 caught
+up in the commit that added the epoch to the feed and recovery headers,
+and the version 4 fixtures went with it.

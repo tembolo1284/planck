@@ -71,7 +71,7 @@ gain it.
 | Feed `PacketHeader` | 16 | 48 | The 4 reserved bytes become a 2-byte protocol version and 2 reserved. A `VenueId` and the epoch follow. (Revised: 40 without the epoch.) |
 | `LoginRequest` | 40 | 64 | Adds a `VenueId`: the history the client expects and the highest generation it has seen. Zero if it has none. |
 | `LoginAccepted` | 40 | 64 | Adds the venue's `VenueId`. |
-| `LoginRejected` | same | same | Two more reasons: `WrongVenue` and `StaleVenue`. |
+| `LoginRejected` | same | same | Three more reasons: `WrongVenue`, `StaleVenue` and `TwinVenue`. |
 | `SnapshotBegin` | 24 | 56 | Adds the `VenueId` and the epoch of the venue that made the snapshot. (Revised: 48 without the epoch.) |
 | `ReplayBegin` | 24 | 56 | Adds the `VenueId` and the epoch of the venue that kept the messages. (Revised: 48 without the epoch.) |
 | Replication `Hello` | 16 | 40 | Link version 2. Each end sends one, with its `VenueId`. Two more verdicts: `WrongHistory` and `Stale`. |
@@ -104,7 +104,10 @@ subscriber can refuse what it does not speak.
 5. **At login the venue checks what the client has seen.** Another history
    is refused with `WrongVenue`. A higher generation than its own is
    refused with `StaleVenue`, with a warning to the operator. The venue
-   does not stop on a client's word alone.
+   does not stop on a client's word alone. Revised: its own history and
+   generation under another epoch is refused with `TwinVenue`. The three
+   are three codes, so whoever is refused can tell which it was. A client
+   that names no venue, or an epoch of zero, is checked for none of them.
 
 ## What a consumer does
 
@@ -190,8 +193,8 @@ venue says: a client, a feed subscriber, a standby, and the programs in
 
 | Step | Where | What | State |
 |-----:|-------|------|-------|
-| V1 | planck | `VenueId` in the wire types and both codecs, the feed header, login and recovery messages, version 5 fixtures, `planck-wire` 0.5.0 | The C++ layouts and the version 5 fixtures are in (`a87229e`), with every identity still zero and without the epoch in the feed and recovery headers. Next, in one commit: that epoch, and `planck-wire` 0.5.0. |
-| V2 | planck | The gateway, publisher, recovery service and the programs in `apps/` fill in and check the identity and the epoch, twins included | |
+| V1 | planck | `VenueId` in the wire types and both codecs, the feed header, login and recovery messages, version 5 fixtures, `planck-wire` 0.5.0 | done. Both codecs speak version 5 with the epoch beside the identity, against the same fixtures. Every identity and epoch the venue sends is still zero. |
+| V2 | planck | The gateway, publisher, recovery service and the programs in `apps/` fill in and check the identity and the epoch, twins included. `planckd` goes on printing, in its startup identity line, the epoch it will put on the wire. faraday runs its drills against this step alone: it needs `planckd`, `planck-state-audit` and `planck-replay`, and does not wait for V4 | next |
 | V3 | planck | Replication link version 2, the standby keeps the identity, `--identity` with `--replicate`, the generation committed before any port opens | |
 | V4 | maxwell, pauli, faraday | The consumers move to version 5 and follow the rules above | |
 

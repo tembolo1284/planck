@@ -117,10 +117,12 @@ impl MsgType {
             Self::CancelOrder | Self::OrderRejected | Self::CancelRejected | Self::SnapshotEnd => {
                 16
             }
-            Self::MdDeleted | Self::ReplayRequest | Self::SnapshotBegin | Self::ReplayBegin => 24,
+            Self::MdDeleted | Self::ReplayRequest => 24,
             Self::NewOrder | Self::OrderAccepted | Self::Canceled | Self::MdAddOrder => 32,
-            Self::LoginRequest | Self::LoginAccepted | Self::MdExecuted => 40,
+            Self::MdExecuted => 40,
             Self::Executed => 48,
+            Self::SnapshotBegin | Self::ReplayBegin => 56,
+            Self::LoginRequest | Self::LoginAccepted => 64,
         }
     }
 
@@ -233,6 +235,16 @@ wire_enum! {
         /// The client asked for reports from a number the venue has not
         /// reached.
         BadSequence = 4,
+        /// The client expects another history: this is not the venue it
+        /// wants.
+        WrongVenue = 5,
+        /// The client has seen a later generation of this history. This
+        /// venue has been replaced.
+        StaleVenue = 6,
+        /// The client follows this history and this generation under
+        /// another epoch. Two venues were started from one copy of the
+        /// files, and this is not the one the client knows.
+        TwinVenue = 7,
     }
 }
 
@@ -254,10 +266,142 @@ wire_enum! {
     }
 }
 
+/// Who a venue is: which history it writes, and which start of that
+/// history this is. `wire::VenueId`.
+///
+/// All zero is an unmanaged venue, one started without `--identity`, or
+/// "no venue in particular" where a client or a subscriber fills it in.
+///
+/// Whoever accepts what a venue says compares these. Another history is
+/// another venue. The same history with a lower generation is a venue
+/// that has been replaced. The same history and generation under another
+/// epoch, which travels beside this in every message that has one, is a
+/// twin started from a copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct VenueId {
+    /// High half of the 128-bit history id.
+    pub history_high: u64,
+    /// Low half.
+    pub history_low: u64,
+    /// Which start of that history. Goes up by one at every start.
+    pub generation: u64,
+}
+
+impl VenueId {
+    /// Size on the wire.
+    pub const SIZE: usize = 24;
+
+    /// No venue: an unmanaged one, or none in particular.
+    pub const NONE: Self = Self {
+        history_high: 0,
+        history_low: 0,
+        generation: 0,
+    };
+
+    /// False for an unmanaged venue, and for "no venue in particular".
+    #[must_use]
+    pub const fn managed(&self) -> bool {
+        (self.history_high | self.history_low) != 0
+    }
+
+    #[must_use]
+    pub const fn same_history(&self, other: &Self) -> bool {
+        self.history_high == other.history_high && self.history_low == other.history_low
+    }
+
+    /// A generation belongs to a history. Without one it must be zero.
+    #[must_use]
+    pub const fn well_formed(&self) -> bool {
+        self.managed() || self.generation == 0
+    }
+
+    /// The identity as it goes on the wire.
+    #[must_use]
+    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+        let mut out = [0u8; Self::SIZE];
+        out[..8].copy_from_slice(&self.history_high.to_le_bytes());
+        out[8..16].copy_from_slice(&self.history_low.to_le_bytes());
+        out[16..].copy_from_slice(&self.generation.to_le_bytes());
+        out
+    }
+
+    /// Read an identity. `None` if the bytes are not exactly
+    /// [`VenueId::SIZE`] of them, or name a generation of no history.
+    #[must_use]
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let bytes: &[u8; Self::SIZE] = bytes.try_into().ok()?;
+        let word = |at: usize| -> Option<u64> {
+            Some(u64::from_le_bytes(bytes[at..at + 8].try_into().ok()?))
+        };
+        let id = Self {
+            history_high: word(0)?,
+            history_low: word(8)?,
+            generation: word(16)?,
+        };
+        id.well_formed().then_some(id)
+    }
+}
+
+impl Field for VenueId {
+    const SIZE: usize = VenueId::SIZE;
+
+    fn put(self, out: &mut [u8]) {
+        out.copy_from_slice(&self.to_bytes());
+    }
+
+    fn get(bytes: &[u8]) -> Option<Self> {
+        Self::from_bytes(bytes)
+    }
+}
+
+#[cfg(test)]
+mod venue_tests {
+    use super::VenueId;
+
+    #[test]
+    fn a_generation_belongs_to_a_history() {
+        assert!(!VenueId::NONE.managed());
+        assert!(VenueId::NONE.well_formed());
+        assert_eq!(VenueId::default(), VenueId::NONE);
+
+        let adrift = VenueId {
+            generation: 2,
+            ..VenueId::NONE
+        };
+        assert!(!adrift.well_formed());
+        assert_eq!(VenueId::from_bytes(&adrift.to_bytes()), None);
+
+        let venue = VenueId {
+            history_high: 7,
+            history_low: 0,
+            generation: 2,
+        };
+        assert!(venue.managed() && venue.well_formed());
+        assert_eq!(VenueId::from_bytes(&venue.to_bytes()), Some(venue));
+        assert_eq!(VenueId::from_bytes(&venue.to_bytes()[..23]), None);
+
+        let later = VenueId {
+            generation: 3,
+            ..venue
+        };
+        assert!(venue.same_history(&later));
+        assert_ne!(venue, later);
+
+        // The two halves are one id: a difference in either is another
+        // venue.
+        let other = VenueId {
+            history_high: 0,
+            history_low: 7,
+            generation: 2,
+        };
+        assert!(!venue.same_history(&other));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::MAX_MESSAGE_SIZE;
+    use crate::{MAX_MESSAGE_SIZE, MAX_REPORT_SIZE};
 
     #[test]
     fn every_type_code_round_trips_and_nothing_else_does() {
@@ -266,6 +410,9 @@ mod tests {
             if let Some(msg_type) = MsgType::from_u8(value) {
                 assert_eq!(msg_type.as_u8(), value);
                 assert!((4..=MAX_MESSAGE_SIZE).contains(&msg_type.size()));
+                if msg_type.is_report() {
+                    assert!(msg_type.size() <= MAX_REPORT_SIZE);
+                }
                 known += 1;
             }
         }
@@ -304,7 +451,15 @@ mod tests {
         assert_eq!(RejectCode::from_u8(10), None);
         assert_eq!(CancelReason::from_u8(3), None);
         assert_eq!(Liquidity::from_u8(2), None);
-        assert_eq!(LoginRejectReason::from_u8(5), None);
+        assert_eq!(
+            LoginRejectReason::from_u8(6),
+            Some(LoginRejectReason::StaleVenue)
+        );
+        assert_eq!(
+            LoginRejectReason::from_u8(7),
+            Some(LoginRejectReason::TwinVenue)
+        );
+        assert_eq!(LoginRejectReason::from_u8(8), None);
         assert_eq!(RecoveryRejectReason::from_u8(7), None);
         assert_eq!(RejectCode::Busy.name(), "Busy");
     }

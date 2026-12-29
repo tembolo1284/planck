@@ -15,10 +15,11 @@
 //! to back. [`Packet::parse`] checks a whole datagram before it hands
 //! out any of it, so a damaged one changes nothing.
 
+use crate::PROTOCOL_VERSION;
 use crate::codec::{Message, message};
 use crate::error::WireError;
 use crate::frame::{Frame, next_frame};
-use crate::types::{MsgType, Side};
+use crate::types::{MsgType, Side, VenueId};
 
 message! {
     MdAddOrder: 32 {
@@ -105,9 +106,13 @@ impl MdMessage {
     }
 }
 
-/// The first 16 bytes of every datagram. Sent alone, back to the venue,
+/// The first 48 bytes of every datagram. Sent alone, back to the venue,
 /// it is also the request for a retransmission.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// The protocol version is on the wire, at offset 12, and is not a field
+/// here: `to_bytes` writes [`PROTOCOL_VERSION`] and `decode` refuses any
+/// other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PacketHeader {
     /// Sequence number of the first message in the datagram. Each one
     /// after it is one higher. Starts at 1.
@@ -117,10 +122,31 @@ pub struct PacketHeader {
     pub count: u16,
     /// Which shard's stream this is.
     pub stream_id: u16,
+    /// The venue that sent this. In a retransmit request, the venue the
+    /// subscriber follows, or [`VenueId::NONE`].
+    pub venue: VenueId,
+    /// Which start of that venue: the number its `LoginAccepted` calls
+    /// the epoch. The same history and generation under another epoch is
+    /// a twin, started from a copy. Zero in a request that follows no
+    /// start in particular.
+    pub epoch: u64,
 }
 
 impl PacketHeader {
-    pub const SIZE: usize = 16;
+    pub const SIZE: usize = 48;
+
+    /// A header for a venue that says nothing about who it is: an
+    /// unmanaged venue, or a request that follows none in particular.
+    #[must_use]
+    pub const fn anonymous(sequence: u64, count: u16, stream_id: u16) -> Self {
+        Self {
+            sequence,
+            count,
+            stream_id,
+            venue: VenueId::NONE,
+            epoch: 0,
+        }
+    }
 
     #[must_use]
     pub fn to_bytes(&self) -> [u8; Self::SIZE] {
@@ -128,6 +154,9 @@ impl PacketHeader {
         out[..8].copy_from_slice(&self.sequence.to_le_bytes());
         out[8..10].copy_from_slice(&self.count.to_le_bytes());
         out[10..12].copy_from_slice(&self.stream_id.to_le_bytes());
+        out[12..14].copy_from_slice(&PROTOCOL_VERSION.to_le_bytes());
+        out[16..40].copy_from_slice(&self.venue.to_bytes());
+        out[40..].copy_from_slice(&self.epoch.to_le_bytes());
         out
     }
 
@@ -135,8 +164,10 @@ impl PacketHeader {
     ///
     /// # Errors
     ///
-    /// `Truncated` if there are fewer than 16 bytes, `BadPacket` if the
-    /// reserved bytes are not zero.
+    /// `Truncated` if there are fewer than 48 bytes. `BadPacket` if the
+    /// datagram is in another protocol version, in which case nothing
+    /// after the version can be trusted, if the reserved bytes are not
+    /// zero, or if the venue names a generation of no history.
     pub fn decode(bytes: &[u8]) -> Result<Self, WireError> {
         let Some(header) = bytes.first_chunk::<{ Self::SIZE }>() else {
             return Err(WireError::Truncated {
@@ -144,28 +175,27 @@ impl PacketHeader {
                 got: bytes.len(),
             });
         };
-        let [
-            s0,
-            s1,
-            s2,
-            s3,
-            s4,
-            s5,
-            s6,
-            s7,
-            c0,
-            c1,
-            i0,
-            i1,
-            reserved @ ..,
-        ] = *header;
-        if reserved != [0; 4] {
+        let u16_at = |at: usize| u16::from_le_bytes([header[at], header[at + 1]]);
+        let u64_at = |at: usize| {
+            let mut word = [0u8; 8];
+            word.copy_from_slice(&header[at..at + 8]);
+            u64::from_le_bytes(word)
+        };
+        if u16_at(12) != PROTOCOL_VERSION {
+            return Err(WireError::BadPacket("another protocol version"));
+        }
+        if u16_at(14) != 0 {
             return Err(WireError::BadPacket("reserved bytes are not zero"));
         }
+        let Some(venue) = VenueId::from_bytes(&header[16..40]) else {
+            return Err(WireError::BadPacket("a generation of no history"));
+        };
         Ok(Self {
-            sequence: u64::from_le_bytes([s0, s1, s2, s3, s4, s5, s6, s7]),
-            count: u16::from_le_bytes([c0, c1]),
-            stream_id: u16::from_le_bytes([i0, i1]),
+            sequence: u64_at(0),
+            count: u16_at(8),
+            stream_id: u16_at(10),
+            venue,
+            epoch: u64_at(40),
         })
     }
 
@@ -284,11 +314,7 @@ mod tests {
 
     #[test]
     fn messages_carry_consecutive_sequence_numbers() {
-        let header = PacketHeader {
-            sequence: 50,
-            count: 2,
-            stream_id: 0,
-        };
+        let header = PacketHeader::anonymous(50, 2, 0);
         let bytes = datagram(header, &[&add(1).to_bytes(), &add(2).to_bytes()]);
         let packet = Packet::parse(&bytes).unwrap();
         let seen: Vec<_> = packet.messages().collect();
@@ -304,11 +330,7 @@ mod tests {
 
     #[test]
     fn count_and_body_must_agree() {
-        let two = PacketHeader {
-            sequence: 1,
-            count: 2,
-            stream_id: 0,
-        };
+        let two = PacketHeader::anonymous(1, 2, 0);
         let short = datagram(two, &[&add(1).to_bytes()]);
         assert!(matches!(
             Packet::parse(&short),
@@ -325,11 +347,7 @@ mod tests {
 
     #[test]
     fn only_market_data_belongs_in_a_datagram() {
-        let header = PacketHeader {
-            sequence: 1,
-            count: 1,
-            stream_id: 0,
-        };
+        let header = PacketHeader::anonymous(1, 1, 0);
         let bytes = datagram(header, &[&Heartbeat {}.to_bytes()]);
         assert!(matches!(
             Packet::parse(&bytes),
@@ -339,11 +357,7 @@ mod tests {
 
     #[test]
     fn a_damaged_message_spoils_the_whole_datagram() {
-        let header = PacketHeader {
-            sequence: 1,
-            count: 2,
-            stream_id: 0,
-        };
+        let header = PacketHeader::anonymous(1, 2, 0);
         let mut bytes = datagram(header, &[&add(1).to_bytes(), &add(2).to_bytes()]);
         // The side of the second message.
         bytes[PacketHeader::SIZE + 32 + 6] = 9;
@@ -356,31 +370,61 @@ mod tests {
     #[test]
     fn header_checks() {
         assert!(matches!(
-            PacketHeader::decode(&[0; 15]),
+            PacketHeader::decode(&[0; 47]),
             Err(WireError::Truncated {
-                needed: 16,
-                got: 15
+                needed: 48,
+                got: 47
             })
         ));
-        let mut bytes = PacketHeader {
-            sequence: 1,
-            count: 0,
-            stream_id: 0,
-        }
-        .to_bytes();
+        let mut bytes = PacketHeader::anonymous(1, 0, 0).to_bytes();
         bytes[15] = 1;
         assert!(matches!(
             PacketHeader::decode(&bytes),
             Err(WireError::BadPacket(_))
         ));
-        let overflow = PacketHeader {
-            sequence: u64::MAX,
-            count: 1,
-            stream_id: 0,
-        };
+        let overflow = PacketHeader::anonymous(u64::MAX, 1, 0);
         assert!(matches!(
             Packet::parse(&datagram(overflow, &[&add(1).to_bytes()])),
             Err(WireError::BadPacket(_))
         ));
+    }
+
+    #[test]
+    fn a_datagram_in_another_version_is_not_read() {
+        let header = PacketHeader::anonymous(7, 0, 0);
+        let mut bytes = header.to_bytes();
+        assert_eq!(bytes[12..14], PROTOCOL_VERSION.to_le_bytes());
+        assert_eq!(PacketHeader::decode(&bytes), Ok(header));
+        bytes[12] = bytes[12].wrapping_add(1);
+        assert_eq!(
+            PacketHeader::decode(&bytes),
+            Err(WireError::BadPacket("another protocol version"))
+        );
+    }
+
+    #[test]
+    fn the_header_says_which_start_of_which_venue() {
+        let header = PacketHeader {
+            sequence: 9,
+            count: 0,
+            stream_id: 3,
+            venue: VenueId {
+                history_high: 1,
+                history_low: 2,
+                generation: 4,
+            },
+            epoch: 77,
+        };
+        let bytes = header.to_bytes();
+        assert_eq!(bytes.len(), 48);
+        assert_eq!(PacketHeader::decode(&bytes), Ok(header));
+
+        // A generation of no history is not an identity.
+        let mut adrift = bytes;
+        adrift[16..32].fill(0);
+        assert_eq!(
+            PacketHeader::decode(&adrift),
+            Err(WireError::BadPacket("a generation of no history"))
+        );
     }
 }

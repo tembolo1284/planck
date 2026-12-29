@@ -18,13 +18,14 @@ use crate::error::WireError;
 use crate::frame::Frame;
 use crate::types::{
     CancelReason, Liquidity, LoginRejectReason, MsgType, OrderType, RejectCode, Side, TimeInForce,
+    VenueId,
 };
 
 // ---- session ----
 
 message! {
     /// Client to venue. The first message on every connection.
-    LoginRequest: 40 {
+    LoginRequest: 64 {
         4 => protocol_version: u16,
         8 => client_id: u32,
         16 => token: u64,
@@ -34,12 +35,16 @@ message! {
         /// The number of the first report the client has not seen. Zero:
         /// only what is new. 1: everything the venue still holds.
         32 => next_report: u64,
+        /// The venue the client means to reach: the history it expects
+        /// and the highest generation of it that it has seen.
+        /// [`VenueId::NONE`] if it expects none in particular.
+        40 => known: VenueId,
     }
 }
 
 impl LoginRequest {
-    /// A first login: this protocol version, and nothing wanted from
-    /// before.
+    /// A first login: this protocol version, nothing wanted from
+    /// before, and no venue in particular expected.
     #[must_use]
     pub const fn fresh(client_id: u32, token: u64) -> Self {
         Self {
@@ -48,6 +53,7 @@ impl LoginRequest {
             token,
             epoch: 0,
             next_report: 0,
+            known: VenueId::NONE,
         }
     }
 
@@ -61,13 +67,23 @@ impl LoginRequest {
             token,
             epoch,
             next_report,
+            known: VenueId::NONE,
         }
+    }
+
+    /// The same login, naming the venue the client means to reach. A
+    /// venue on another history, or one that has been replaced, refuses
+    /// it.
+    #[must_use]
+    pub const fn expecting(mut self, known: VenueId) -> Self {
+        self.known = known;
+        self
     }
 }
 
 message! {
     /// Venue to client.
-    LoginAccepted: 40 {
+    LoginAccepted: 64 {
         4 => session_id: u16,
         /// The venue ends a connection it has heard nothing on for this
         /// long, in milliseconds. Zero means it never does. Send
@@ -85,6 +101,10 @@ message! {
         /// The highest client order id the venue has had from this
         /// session. A `NewOrder` whose id is not above it is ignored.
         32 => last_client_order_id: u64,
+        /// Who answered. Hang up on another history, on a generation
+        /// below one already seen, and on the same generation under
+        /// another `epoch`.
+        40 => venue: VenueId,
     }
 }
 
@@ -389,5 +409,31 @@ mod tests {
         assert_eq!(LoginRequest::fresh(1, 2).protocol_version, PROTOCOL_VERSION);
         let again = LoginRequest::resuming(1, 2, 3, 4);
         assert_eq!((again.epoch, again.next_report), (3, 4));
+        assert_eq!(again.known, VenueId::NONE);
+    }
+
+    #[test]
+    fn a_login_can_name_the_venue_it_means_to_reach() {
+        let known = VenueId {
+            history_high: 0,
+            history_low: 8,
+            generation: 3,
+        };
+        let request = LoginRequest::fresh(1, 2).expecting(known);
+        let bytes = request.to_bytes();
+        assert_eq!(bytes.len(), 64);
+        assert_eq!(LoginRequest::decode(&bytes), Ok(request));
+
+        // A generation of no history is not well formed, here as in the
+        // venue's own check.
+        let mut adrift = bytes;
+        adrift[40..56].fill(0);
+        assert_eq!(
+            LoginRequest::decode(&adrift),
+            Err(WireError::BadField {
+                message: MsgType::LoginRequest,
+                field: "known",
+            })
+        );
     }
 }

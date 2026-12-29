@@ -25,7 +25,7 @@ use crate::codec::{Message, message};
 use crate::error::WireError;
 use crate::frame::Frame;
 use crate::market_data::{MdAddOrder, MdDeleted, MdExecuted};
-use crate::types::{MsgType, RecoveryRejectReason};
+use crate::types::{MsgType, RecoveryRejectReason, VenueId};
 
 message! {
     /// Subscriber to venue: the books of one stream, as they are now.
@@ -74,7 +74,7 @@ impl ReplayRequest {
 
 message! {
     /// Venue to subscriber: a snapshot follows.
-    SnapshotBegin: 24 {
+    SnapshotBegin: 56 {
         4 => stream_id: u16,
         /// The snapshot holds the effect of every feed message up to and
         /// including this one. Zero for a stream that has published
@@ -82,6 +82,11 @@ message! {
         8 => last_sequence: u64,
         /// How many `MdAddOrder` messages follow, before `SnapshotEnd`.
         16 => orders: u32,
+        /// The venue whose books these are.
+        24 => venue: VenueId,
+        /// Which start of that venue: the epoch its `LoginAccepted` and
+        /// its datagrams carry.
+        48 => epoch: u64,
     }
 }
 
@@ -98,10 +103,14 @@ message! {
     /// Venue to subscriber: the next `count` messages are the feed
     /// messages numbered from `first_sequence`, as they were published.
     /// `count` can be fewer than were asked for.
-    ReplayBegin: 24 {
+    ReplayBegin: 56 {
         4 => stream_id: u16,
         8 => first_sequence: u64,
         16 => count: u32,
+        /// The venue that kept these messages.
+        24 => venue: VenueId,
+        /// Which start of that venue.
+        48 => epoch: u64,
     }
 }
 
@@ -171,12 +180,14 @@ mod tests {
 
     #[test]
     fn decode_refuses_a_reserved_byte_that_is_set() {
-        let mut bytes = SnapshotBegin {
+        let begin = SnapshotBegin {
             stream_id: 2,
             last_sequence: 9,
             orders: 0,
-        }
-        .to_bytes();
+            venue: VenueId::NONE,
+            epoch: 0,
+        };
+        let mut bytes = begin.to_bytes();
         bytes[6] = 1;
         assert_eq!(
             SnapshotBegin::decode(&bytes),
@@ -190,6 +201,36 @@ mod tests {
             ReplayRequest::decode(&bytes),
             Err(WireError::ReservedNotZero {
                 message: MsgType::ReplayRequest
+            })
+        );
+    }
+
+    #[test]
+    fn an_answer_says_which_start_of_which_venue() {
+        let venue = VenueId {
+            history_high: 5,
+            history_low: 6,
+            generation: 2,
+        };
+        let replay = ReplayBegin {
+            stream_id: 1,
+            first_sequence: 10,
+            count: 4,
+            venue,
+            epoch: 99,
+        };
+        let bytes = replay.to_bytes();
+        assert_eq!(bytes.len(), 56);
+        assert_eq!(ReplayBegin::decode(&bytes), Ok(replay));
+
+        // A generation of no history is not an identity.
+        let mut adrift = bytes;
+        adrift[24..40].fill(0);
+        assert_eq!(
+            ReplayBegin::decode(&adrift),
+            Err(WireError::BadField {
+                message: MsgType::ReplayBegin,
+                field: "venue",
             })
         );
     }
