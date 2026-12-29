@@ -290,7 +290,12 @@ Status Catalog::load_file(
         status = Status::InvalidArgument;
     }
 
-    const std::unique_ptr<char[]> data{
+    // Not const, on purpose (F-46). In C++23 mode Clang compiled a const
+    // unique_ptr holding a nothrow array new of more than 1,048,576
+    // elements as if the allocation had failed. This function then
+    // returned Capacity without reading the file. Seen with Clang 18 and
+    // 22. GCC does not do it.
+    std::unique_ptr<char[]> data{
         new (std::nothrow) char[kMaxFileBytes + 1]
     };
 

@@ -4,6 +4,8 @@
 #include <memory>
 #include <string_view>
 
+#include <unistd.h>
+
 #include "planck/instrument/catalog.hpp"
 
 namespace {
@@ -263,11 +265,42 @@ PLANCK-INSTRUMENTS 1
     );
 }
 
+// F-46. Built with Clang, load_file() gave up before it read the file.
+// Only the programs called it, so only two end-to-end tests noticed.
+void files() {
+    char path[] = "/tmp/planck-instrument-XXXXXX";
+    const int fd = ::mkstemp(path);
+
+    CHECK(fd >= 0);
+
+    const auto wrote = ::write(fd, kCatalog.data(), kCatalog.size());
+
+    CHECK(wrote == static_cast<ssize_t>(kCatalog.size()));
+    CHECK(::close(fd) == 0);
+
+    const auto from_file = std::make_unique<Catalog>();
+    const Status status = from_file->load_file(path);
+
+    static_cast<void>(::unlink(path));
+
+    CHECK(status == Status::Ok);
+    CHECK(from_file->size() == 2);
+
+    const auto from_text = std::make_unique<Catalog>();
+
+    CHECK(from_text->load_text(kCatalog) == Status::Ok);
+    CHECK(from_file->fingerprint() == from_text->fingerprint());
+
+    // The file is gone now, and a catalog that cannot be read is not Ok.
+    CHECK(from_file->load_file(path) != Status::Ok);
+}
+
 }  // namespace
 
 int main() {
     decimals();
     catalogs();
+    files();
 
     std::puts(
         "PASS: decimal arithmetic, conversions and instrument catalog"

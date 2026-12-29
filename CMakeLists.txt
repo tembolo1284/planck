@@ -56,6 +56,21 @@ if(PLANCK_SANITIZE)
     target_link_options(planck_sanitize INTERFACE
         -fsanitize=${PLANCK_SANITIZE}
     )
+
+    # W-137. Built by GCC 16.0.1 with -march=native on a CPU with AVX-512,
+    # every replication test faults in Sender::init() under
+    # AddressSanitizer, unless its fake stack is off. The fake stack is
+    # where it keeps a function's locals to catch use after return. The
+    # cause looks like the alignment of that stack and is not pinned
+    # down, so a native GCC build keeps locals on the real stack.
+    # A --portable build still has the check.
+    if(PLANCK_NATIVE
+       AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU"
+       AND PLANCK_SANITIZE MATCHES "address")
+        target_compile_options(planck_sanitize INTERFACE
+            --param=asan-use-after-return=0
+        )
+    endif()
 endif()
 
 target_link_libraries(planck_flags INTERFACE planck_sanitize)
