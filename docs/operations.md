@@ -294,6 +294,23 @@ the process. It leaves out the kernel on both sides (W-66). Use
 Counters reach the printout up to 1024 loop passes late, so the last digits
 of two lines printed together may not agree.
 
+## Another venue on this history
+
+A venue cannot see that it has been replaced, or that a second venue was
+started from a copy of its files. A client can, and says so when it logs
+in (`protocol.md`, "Which venue"). The venue refuses that client, goes on
+running, and warns on stderr:
+
+```
+planckd: WARNING: a client has seen generation 5 of this history. This venue is generation 4. If the client is right, this venue has been replaced and must be stopped. Logins refused for it: 1
+planckd: WARNING: a client follows generation 4 of this history under another epoch. Another venue may be running from a copy of this one's files. Logins refused for it: 1
+```
+
+It warns the first time at once, then no more often than every ten
+seconds, and once more as it stops. It does not stop by itself: a client's
+word is not proof, and one mistaken client must not be able to take a
+venue down. Find out which venue is the rightful one, and stop the other.
+
 ## When something is stuck
 
 A shard hands its reports to the gateway, its market data to the

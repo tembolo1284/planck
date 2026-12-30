@@ -1,6 +1,6 @@
 # Testing
 
-535 tests. This page says how to run them, what each group proves, and what
+541 tests. This page says how to run them, what each group proves, and what
 is expected of new code.
 
 ## Running
@@ -39,13 +39,13 @@ Each test has a label. `-L` selects by it.
 |-------|------:|------------|----------|
 | `unit` | 297 | One module at a time, deterministic, fast | `planck_unit_tests`, `planck_apps_tests`, `planck_bench_tests` |
 | `property` | 33 | Random runs against an independent model | `planck_property_tests` |
-| `integration` | 171 | More than one thread, or real sockets on loopback | `planck_integration_tests` |
+| `integration` | 177 | More than one thread, or real sockets on loopback | `planck_integration_tests` |
 | `capi` | 21 | The C library, from C++, C and Python | `planck_capi_tests`, `planck_capi_smoke`, two scripts |
 | `e2e` | 9 | The programs as separate processes | `apps_smoke.sh`, `venue_identity_smoke.sh`, `wire_identity_smoke.py`, `instrument_smoke.sh`, `replication_smoke.sh`, `standby_wait_smoke.sh`, `bench_smoke.sh`, `checkpoint_smoke.sh`, `state_audit_smoke.sh` |
 | `tools` | 3 | The scripts and the house rules | `scripts_smoke.sh`, `check_style.py`, `test_tools.py` |
 | `rust` | 1 | The Rust codec in `rust/planck-wire`, run through `cargo test` | `cargo`. Left out where there is none. |
 
-Sanitizer builds run 534, because the Python test of the C library is
+Sanitizer builds run 540, because the Python test of the C library is
 skipped there. So does a machine without Python's `cffi`. A machine
 without `cargo` runs one fewer again.
 
@@ -97,7 +97,7 @@ for ever on a single thread, which no shorter run had hit.
 |------|--------|
 | `ring_stress_test.cpp` | Two threads, millions of messages, every one delivered once and in order, for several ring sizes |
 | `shard_thread_test.cpp` | A shard on its own thread through a long random run, with a `FeedAuditor` checking every message |
-| `gateway_test.cpp` | Login and who is let in, sessions that outlive connections, cancel on disconnect, heartbeats and silence, numbered reports and their recovery, orders sent twice, routing, rejects, protocol violations, connection limits, all over real TCP |
+| `gateway_test.cpp` | Login and who is let in, which venue a client expects and when it is turned away for it, sessions that outlive connections, cancel on disconnect, heartbeats and silence, numbered reports and their recovery, orders sent twice, routing, rejects, protocol violations, connection limits, all over real TCP |
 | `feed_test.cpp` | Sequencing, batching, heartbeats, gaps, retransmission, giving up, and a book rebuilt across a real socket |
 | `full_stack_test.cpp` | Shard, gateway and publisher threads together, with clients on TCP and a subscriber on UDP |
 | `journal_thread_test.cpp` | Shard on one thread and recorder on another: every command reaches the file, in order. A shard told to stop while its journal ring is full still journals its last command |
@@ -109,7 +109,10 @@ ways over raw sockets, sharing no code with planck: off a feed datagram,
 out of a `LoginAccepted` and out of a `SnapshotBegin`. All three must name
 the history, generation and epoch in the daemon's startup line. It does
 this for a venue that is created, for the same one resumed, and for an
-unmanaged one, which must name no venue and one start.
+unmanaged one, which must name no venue and one start. It then logs in
+naming a venue: another history, a later generation and this generation
+under another epoch must each be refused with its own reason, and the
+daemon must warn of the last two and say how many it refused.
 
 `apps_smoke.sh` starts `planckd`, trades through it with `planck-client`,
 watches the feed with `planck-mdtap`, kills the venue with `kill -9`,

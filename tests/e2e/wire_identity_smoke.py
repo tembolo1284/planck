@@ -1,10 +1,15 @@
-"""Wire version 5, step V2a: what planckd says it is, it says on every surface.
+"""Wire version 5, step V2: what planckd says it is, and whom it turns away.
 
 Starts a real planckd and reads its identity three ways, with nothing of
 planck's in between: off a feed datagram, out of a LoginAccepted and out of
 a SnapshotBegin. All three must name the history, generation and epoch the
 daemon printed when it started. A managed venue is created, stopped and
 resumed. An unmanaged one must name no venue and still name its start.
+
+Each venue is then sent logins that name a venue. One that expects another
+history, one that has seen a later generation and one that follows this
+generation under another epoch must each be refused with its own reason,
+and the daemon must warn its operator of the last two.
 """
 import re
 import signal
@@ -25,6 +30,10 @@ SNAPSHOT_REQUEST = struct.Struct("<HBBHH")
 SNAPSHOT_BEGIN = struct.Struct("<HBBHHQIIQQQQ")
 TYPE_LOGIN_REQUEST = 0x01
 TYPE_LOGIN_ACCEPTED = 0x02
+TYPE_LOGIN_REJECTED = 0x03
+WRONG_VENUE = 5
+STALE_VENUE = 6
+TWIN_VENUE = 7
 TYPE_SNAPSHOT_REQUEST = 0x50
 TYPE_SNAPSHOT_BEGIN = 0x52
 
@@ -54,14 +63,73 @@ def on_the_feed(sock):
     return fields[5:8], fields[8], fields[2]
 
 
-def at_login(address):
+def login(address, known=(0, 0, 0), epoch=0):
+    """Log in naming `known` and `epoch`. ("in", venue, epoch) or ("out", reason)."""
     with socket.create_connection(address, timeout=10) as sock:
         sock.sendall(LOGIN_REQUEST.pack(LOGIN_REQUEST.size, TYPE_LOGIN_REQUEST, 0, VERSION, 0,
-                                        1, 0, 0, 0, 0, 0, 0, 0))
-        fields = LOGIN_ACCEPTED.unpack(exactly(sock, LOGIN_ACCEPTED.size))
-    if fields[0] != LOGIN_ACCEPTED.size or fields[1] != TYPE_LOGIN_ACCEPTED:
-        raise RuntimeError(f"the login was answered with type {fields[1]:#x}")
-    return fields[9:12], fields[5]
+                                        1, 0, 0, epoch, 0, *known))
+        head = exactly(sock, 4)
+        length, kind = struct.unpack("<HB", head[:3])
+        body = head + exactly(sock, length - 4)
+    if kind == TYPE_LOGIN_REJECTED:
+        return "out", body[4]
+    if kind != TYPE_LOGIN_ACCEPTED or length != LOGIN_ACCEPTED.size:
+        raise RuntimeError(f"the login was answered with type {kind:#x}")
+    fields = LOGIN_ACCEPTED.unpack(body)
+    return "in", fields[9:12], fields[5]
+
+
+def at_login(address):
+    answer = login(address)
+    if answer[0] != "in":
+        raise RuntimeError(f"a login that names no venue was refused: reason {answer[1]}")
+    return answer[1], answer[2]
+
+
+def expect_refusals(name, address, venue, epoch):
+    """What a venue that is `venue` under `epoch` must say to those who know better."""
+    high, low, generation = venue
+    other_epoch = epoch ^ 2
+    cases = [
+        ("another history", (high ^ 1, low, generation), epoch, WRONG_VENUE),
+        ("a later generation", (high, low, generation + 1), epoch, STALE_VENUE),
+        ("a later generation and no start", (high, low, generation + 5), 0, STALE_VENUE),
+        ("this generation under another epoch", venue, other_epoch, TWIN_VENUE),
+    ]
+    for what, known, sent_epoch, reason in cases:
+        answer = login(address, known, sent_epoch)
+        if answer != ("out", reason):
+            raise RuntimeError(f"{name}: a login that names {what} got {answer}, "
+                               f"wanted reason {reason}")
+    for what, known, sent_epoch in [
+            ("this start", venue, epoch),
+            ("this generation and no start", venue, 0),
+            ("the history and no generation", (high, low, 0), 0)]:
+        answer = login(address, known, sent_epoch)
+        if answer != ("in", venue, epoch):
+            raise RuntimeError(f"{name}: a login that names {what} got {answer}")
+    if generation > 1:
+        answer = login(address, (high, low, generation - 1), other_epoch)
+        if answer != ("in", venue, epoch):
+            raise RuntimeError(f"{name}: a client from the start before got {answer}")
+
+
+def expect_warnings(name, log, venue):
+    """The operator is told of the later generation and of the twin, and of how many.
+
+    A warning can be printed while the logins are still arriving, so only
+    the last of each kind has to be complete.
+    """
+    text = log.read_text()
+    stale = re.findall(r"^planckd: WARNING: a client has seen generation (\d+) of this history\. "
+                       r"This venue is generation (\d+)\..* Logins refused for it: (\d+)$",
+                       text, re.M)
+    if not stale or stale[-1] != (str(venue[2] + 5), str(venue[2]), "2"):
+        raise RuntimeError(f"{name}: no warning of a later generation, or a wrong one:\n{text}")
+    twin = re.findall(r"^planckd: WARNING: a client follows generation (\d+) of this history "
+                      r"under another epoch\..* Logins refused for it: (\d+)$", text, re.M)
+    if not twin or twin[-1] != (str(venue[2]), "1"):
+        raise RuntimeError(f"{name}: no warning of a twin, or a wrong one:\n{text}")
 
 
 def at_recovery(address, stream):
@@ -114,9 +182,23 @@ def run(bin_dir, work, name, *extra):
         if len(set(said.values())) != 1:
             raise RuntimeError(f"{name}: the surfaces disagree: {said}")
 
+        managed = feed_venue != (0, 0, 0)
+        if managed:
+            expect_refusals(name, endpoint(text, "order entry on"), feed_venue, feed_epoch)
+        else:
+            answer = login(endpoint(text, "order entry on"), (1, 2, 0), 0)
+            if answer != ("out", WRONG_VENUE):
+                raise RuntimeError(f"{name}: an unmanaged venue answered to a history: {answer}")
+
+        # Being refused a client is no reason for a venue to stop, or to
+        # stop badly.
         daemon.send_signal(signal.SIGTERM)
         if daemon.wait(timeout=30) != 0:
             raise RuntimeError(f"{name}: planckd did not stop cleanly:\n{log.read_text()}")
+        if managed:
+            expect_warnings(name, log, feed_venue)
+        elif "WARNING" in log.read_text():
+            raise RuntimeError(f"{name}: warned of another venue:\n{log.read_text()}")
         printed = re.search(r"^identity history=(\w{16})(\w{16}) generation=(\d+) epoch=(\d+)$",
                             text, re.M)
         return feed_venue, feed_epoch, printed

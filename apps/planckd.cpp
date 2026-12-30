@@ -242,6 +242,10 @@ struct GatewayRuntime {
         reports_unsent, protocol_errors, slow_consumers, bad_credentials, session_closes,
         heartbeats_out, idle_timeouts, login_timeouts, reports_rebuilt, reports_recovered, recoveries,
         recovery_gaps, duplicate_orders, durable_waits;
+    // Logins refused because the client knows of another venue on this
+    // history: a later generation, or this one under another epoch. The
+    // main thread warns the operator when either moves.
+    Counter stale_venue, stale_venue_generation, twin_venue;
 
     // Time from a request coming off the socket to its report being picked
     // up to send, in counter ticks. Only the gateway thread touches it.
@@ -290,6 +294,9 @@ struct GatewayRuntime {
         heartbeats_out.set(s.heartbeats_out);
         idle_timeouts.set(s.idle_timeouts);
         login_timeouts.set(s.login_timeouts);
+        stale_venue_generation.set(s.stale_venue_generation);
+        stale_venue.set(s.stale_venue);
+        twin_venue.set(s.twin_venue);
     }
 };
 
@@ -1512,6 +1519,53 @@ struct StallWatch {
     bool alone = false;
 };
 
+// What the operator has been told about other venues on this history.
+struct VenueWatch {
+    std::uint64_t stale_told = 0;
+    std::uint64_t twin_told = 0;
+    // Passes of the main loop until the next warning may be printed.
+    std::uint32_t quiet = 0;
+};
+
+// A client can know something this venue cannot: that a later generation
+// of its history exists, or that another venue is running on the same
+// generation. The gateway refuses such a client and counts it. The venue
+// does not stop on a client's word, so the operator is told here: the
+// first time at once, then no more often than every ten seconds, and once
+// more as the venue stops (`last`), so that nothing counted goes unsaid.
+void warn_of_other_venues(const Venue& venue, const Options& options, VenueWatch& watch,
+                          bool last) noexcept {
+    constexpr std::uint32_t kQuietPasses = 100;
+    if (watch.quiet != 0 && !last) {
+        --watch.quiet;
+        return;
+    }
+    const GatewayRuntime& gateway = venue.gateway;
+    const std::uint64_t stale = gateway.stale_venue.get();
+    const std::uint64_t twin = gateway.twin_venue.get();
+    if (stale > watch.stale_told) {
+        std::fprintf(stderr,
+                     "planckd: WARNING: a client has seen generation %llu of this history. This "
+                     "venue is generation %llu. If the client is right, this venue has been "
+                     "replaced and must be stopped. Logins refused for it: %llu\n",
+                     static_cast<unsigned long long>(gateway.stale_venue_generation.get()),
+                     static_cast<unsigned long long>(options.venue.generation),
+                     static_cast<unsigned long long>(stale));
+        watch.stale_told = stale;
+        watch.quiet = kQuietPasses;
+    }
+    if (twin > watch.twin_told) {
+        std::fprintf(stderr,
+                     "planckd: WARNING: a client follows generation %llu of this history under "
+                     "another epoch. Another venue may be running from a copy of this one's "
+                     "files. Logins refused for it: %llu\n",
+                     static_cast<unsigned long long>(options.venue.generation),
+                     static_cast<unsigned long long>(twin));
+        watch.twin_told = twin;
+        watch.quiet = kQuietPasses;
+    }
+}
+
 // Look for a shard that cannot hand over its output, and for a sync the
 // disk has not answered. Warns at half the limit. True at the limit: the
 // venue must stop (S-42).
@@ -1677,8 +1731,10 @@ int run(Options options) noexcept {
     bool journal_failure_reported = false;
     bool stopped_by_failure = false;
     StallWatch watch;
+    VenueWatch others;
     while (!stop.load(std::memory_order_relaxed)) {
         static_cast<void>(::nanosleep(&tick, nullptr));
+        warn_of_other_venues(*venue, options, others, false);
         if (stuck_too_long(*venue, options, watch)) {
             // A shard waiting inside a command for room that will not come
             // has to be told, or it never looks at the stop flag.
@@ -1716,6 +1772,7 @@ int run(Options options) noexcept {
 
     std::printf("stopping\n");
     shut_down(*venue, options.shards);
+    warn_of_other_venues(*venue, options, others, true);
     // Every thread has gone, so each shard's last word is safe to read.
     for (std::uint32_t i = 0; i < options.shards; ++i) {
         const ShardRuntime& shard = venue->shards[i];

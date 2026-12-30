@@ -1119,6 +1119,148 @@ TEST_F(GatewayRecovery, LoginSaysWhichVenueAnswered) {
     EXPECT_EQ(carol->resume(3, 0, 0).venue, venue);
 }
 
+// ---- wire version 5: the venue checks what the client has seen ----
+
+// A gateway that is generation 3 of a history, under epoch kEpoch.
+class GatewayVenue : public GatewayRecovery {
+protected:
+    static constexpr wire::VenueId kVenue{.history_high = 0xAAAA'0000'0000'0001,
+                                          .history_low = 0xBBBB'0000'0000'0002,
+                                          .generation = 3};
+
+    void SetUp() override {
+        GatewayConfig config = holding();
+        config.venue = kVenue;
+        start(config);
+    }
+
+    // A login that names the venue the client expects: the generation of
+    // kVenue's history it has seen, and the start it last spoke to.
+    static wire::LoginRequest knowing(std::uint32_t client_id, std::uint64_t generation,
+                                      std::uint64_t epoch) {
+        wire::LoginRequest request{};
+        request.client_id = client_id;
+        request.epoch = epoch;
+        request.known = kVenue;
+        request.known.generation = generation;
+        return request;
+    }
+
+    void expect_refused_for(const wire::LoginRequest& request, wire::LoginRejectReason reason) {
+        const auto someone = client();
+        someone->send(request);
+        EXPECT_EQ(someone->expect<wire::LoginRejected>().reason, reason)
+            << "generation " << request.known.generation << " epoch " << request.epoch;
+        EXPECT_TRUE(someone->closed_by_server()) << "a refused login must end the connection";
+    }
+
+    wire::LoginAccepted expect_let_in(const wire::LoginRequest& request) {
+        const auto someone = client();
+        someone->send(request);
+        return someone->expect<wire::LoginAccepted>();
+    }
+};
+
+TEST_F(GatewayVenue, AClientThatExpectsAnotherHistoryIsRefused) {
+    wire::LoginRequest other = knowing(1, 3, kEpoch);
+    other.known.history_high ^= 1;
+    expect_refused_for(other, wire::LoginRejectReason::WrongVenue);
+    other = knowing(1, 3, 0);
+    other.known.history_low ^= 0x8000'0000'0000'0000;
+    expect_refused_for(other, wire::LoginRejectReason::WrongVenue);
+    EXPECT_EQ(gateway_->stats().wrong_venue, 2U);
+    EXPECT_EQ(gateway_->stats().stale_venue, 0U);
+    EXPECT_EQ(gateway_->stats().twin_venue, 0U);
+
+    // The refusal left nothing behind: the same client may still log in.
+    wait_until_nobody_is_connected();
+    EXPECT_EQ(expect_let_in(knowing(1, 3, kEpoch)).venue, kVenue);
+}
+
+TEST_F(GatewayVenue, AClientThatHasSeenALaterGenerationIsRefused) {
+    expect_refused_for(knowing(1, 4, kEpoch), wire::LoginRejectReason::StaleVenue);
+    // It needs no start to say so: a generation alone is enough.
+    expect_refused_for(knowing(1, 9, 0), wire::LoginRejectReason::StaleVenue);
+    expect_refused_for(knowing(2, 5, kEpoch + 1), wire::LoginRejectReason::StaleVenue);
+    EXPECT_EQ(gateway_->stats().stale_venue, 3U);
+    EXPECT_EQ(gateway_->stats().stale_venue_generation, 9U) << "the latest any client claimed";
+    EXPECT_EQ(gateway_->stats().wrong_venue, 0U);
+    EXPECT_EQ(gateway_->stats().twin_venue, 0U);
+    // The venue does not stop on a client's word.
+    EXPECT_EQ(expect_let_in(knowing(1, 3, kEpoch)).venue, kVenue);
+}
+
+TEST_F(GatewayVenue, AClientThatFollowsThisGenerationUnderAnotherEpochIsRefused) {
+    expect_refused_for(knowing(1, 3, kEpoch + 1), wire::LoginRejectReason::TwinVenue);
+    expect_refused_for(knowing(1, 3, kEpoch - 1), wire::LoginRejectReason::TwinVenue);
+    EXPECT_EQ(gateway_->stats().twin_venue, 2U);
+    EXPECT_EQ(gateway_->stats().wrong_venue, 0U);
+    EXPECT_EQ(gateway_->stats().stale_venue, 0U);
+}
+
+TEST_F(GatewayVenue, AClientThatKnowsThisVenueOrAnEarlierStartOfItIsLetIn) {
+    // This start.
+    wire::LoginAccepted accepted = expect_let_in(knowing(1, 3, kEpoch));
+    EXPECT_EQ(accepted.venue, kVenue);
+    EXPECT_EQ(accepted.epoch, kEpoch);
+    // This generation, and no start to compare: it cannot be shown a twin.
+    EXPECT_EQ(expect_let_in(knowing(2, 3, 0)).venue, kVenue);
+    // An earlier start, from before a restart. Its epoch is not this one's
+    // and is not meant to be. It is let in and told where things stand now.
+    accepted = expect_let_in(knowing(3, 2, kEpoch - 1));
+    EXPECT_EQ(accepted.venue.generation, 3U);
+    EXPECT_EQ(accepted.epoch, kEpoch);
+    // The history, and no generation seen yet.
+    EXPECT_EQ(expect_let_in(knowing(4, 0, 0)).venue, kVenue);
+    // No venue in particular.
+    wire::LoginRequest anyone{};
+    anyone.client_id = 5;
+    anyone.epoch = kEpoch + 7;
+    EXPECT_EQ(expect_let_in(anyone).venue, kVenue);
+
+    EXPECT_EQ(gateway_->stats().wrong_venue, 0U);
+    EXPECT_EQ(gateway_->stats().stale_venue, 0U);
+    EXPECT_EQ(gateway_->stats().twin_venue, 0U);
+    EXPECT_EQ(gateway_->stats().stale_venue_generation, 0U);
+}
+
+TEST_F(GatewayVenue, TheTokenIsCheckedBeforeTheVenue) {
+    const auto credentials = std::make_unique<Credentials>();
+    ASSERT_EQ(credentials->add(7, 0xfeedULL), Status::Ok);
+    GatewayConfig config = holding();
+    config.venue = kVenue;
+    config.credentials = credentials.get();
+    start(config);
+
+    // A stranger learns nothing about which venue this is.
+    wire::LoginRequest stranger = knowing(7, 4, kEpoch);
+    stranger.token = 0xbadULL;
+    expect_refused_for(stranger, wire::LoginRejectReason::BadCredentials);
+    stranger.known.history_high ^= 1;
+    expect_refused_for(stranger, wire::LoginRejectReason::BadCredentials);
+    EXPECT_EQ(gateway_->stats().stale_venue, 0U);
+    EXPECT_EQ(gateway_->stats().wrong_venue, 0U);
+
+    wire::LoginRequest member = knowing(7, 4, kEpoch);
+    member.token = 0xfeedULL;
+    expect_refused_for(member, wire::LoginRejectReason::StaleVenue);
+}
+
+TEST_F(GatewayRecovery, AnUnmanagedVenueIsNoHistorysVenue) {
+    ASSERT_FALSE(gateway_->venue().managed());
+    wire::LoginRequest request{};
+    request.client_id = 1;
+    request.known = wire::VenueId{.history_high = 1, .history_low = 2, .generation = 0};
+    {
+        const auto someone = client();
+        someone->send(request);
+        EXPECT_EQ(someone->expect<wire::LoginRejected>().reason,
+                  wire::LoginRejectReason::WrongVenue);
+        EXPECT_TRUE(someone->closed_by_server());
+    }
+    EXPECT_EQ(gateway_->stats().wrong_venue, 1U);
+}
+
 TEST_F(GatewayRecovery, LoginSaysWhereTheNumbersStand) {
     EXPECT_EQ(gateway_->epoch(), kEpoch);
     auto alice = client();

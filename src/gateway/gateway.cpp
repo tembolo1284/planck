@@ -410,6 +410,41 @@ bool Gateway::dispatch(Connection& connection, const wire::Frame& frame,
     }
 }
 
+bool Gateway::refuses_venue(const wire::LoginRequest& request,
+                            wire::LoginRejectReason& reason) noexcept {
+    const wire::VenueId& known = request.known;
+    if (!known.managed()) {
+        // It expects no venue in particular.
+        return false;
+    }
+    if (!known.same_history(venue_)) {
+        // Another history, or this venue has none to be.
+        reason = wire::LoginRejectReason::WrongVenue;
+        ++stats_.wrong_venue;
+        return true;
+    }
+    if (known.generation > venue_.generation) {
+        // If the client is right this venue has been replaced. It does not
+        // stop on a client's word: it refuses, and counts, so that whoever
+        // runs it can be told.
+        reason = wire::LoginRejectReason::StaleVenue;
+        ++stats_.stale_venue;
+        if (known.generation > stats_.stale_venue_generation) {
+            stats_.stale_venue_generation = known.generation;
+        }
+        return true;
+    }
+    if (known.generation == venue_.generation && request.epoch != 0 && request.epoch != epoch_) {
+        // One history and one generation started twice. A start commits a
+        // new generation, so this is two venues made from one copy of the
+        // files, and the client follows the other one.
+        reason = wire::LoginRejectReason::TwinVenue;
+        ++stats_.twin_venue;
+        return true;
+    }
+    return false;
+}
+
 void Gateway::on_login(Connection& connection, const wire::LoginRequest& request) noexcept {
     wire::LoginRejected rejected{};
     bool refused = false;
@@ -423,6 +458,10 @@ void Gateway::on_login(Connection& connection, const wire::LoginRequest& request
         // cannot learn which client ids exist.
         rejected.reason = wire::LoginRejectReason::BadCredentials;
         ++stats_.bad_credentials;
+        refused = true;
+    } else if (refuses_venue(request, rejected.reason)) {
+        // After the token, so that a stranger learns nothing about which
+        // venue this is from the answer.
         refused = true;
     } else if (slot_by_session_[request.client_id] != kNoConnection ||
                close_owed_[request.client_id] != 0) {

@@ -14,8 +14,9 @@ and offset given here.
   identity in: every `VenueId` it sends is the history and generation in
   its `venue.identity`, and the epoch beside it is the one `planckd` prints
   when it starts. An unmanaged venue sends an all-zero `VenueId`, and an
-  epoch that still names its start. The venue does not check what a client
-  says it expects yet (step V2b there).
+  epoch that still names its start. The venue checks what a client says it
+  expects when it logs in: "Which venue" below. The programs in `apps/` do
+  not check what the venue says yet (the rest of step V2b there).
 - Every integer is little-endian. There is no padding inside a message.
 - Reserved bytes must be zero when sent. The venue rejects a client message
   whose reserved bytes are not zero.
@@ -81,6 +82,33 @@ at a time.
 
 An order or cancel before step 2 is answered with `OrderRejected` or
 `CancelRejected`, reason NotLoggedIn.
+
+### Which venue
+
+A client may say which venue it means to reach, in `LoginRequest.known`,
+and which start of it that it last spoke to, in `LoginRequest.epoch`. The
+venue checks both against itself, after the token, and turns away a client
+that knows of a venue this one is not.
+
+| The client sends | The venue answers |
+|------------------|-------------------|
+| `known` all zero | Nothing is checked. |
+| Another history than the venue's | `LoginRejected`, reason 5, wrong venue |
+| The venue's history, a generation above the venue's | `LoginRejected`, reason 6, stale venue. If the client is right, this venue has been replaced. |
+| The venue's history and generation, an `epoch` that is not 0 and not the venue's | `LoginRejected`, reason 7, twin venue. Two venues were started from one copy of the files, and the client follows the other. |
+| Anything else: this start, this generation with `epoch` 0, an earlier generation, the history with generation 0 | `LoginAccepted` |
+
+- **An unmanaged venue has no history.** It refuses a login that names
+  one, reason 5.
+- **The venue does not stop on a client's word.** On reasons 6 and 7 it
+  refuses the client and warns its operator, and goes on.
+- **`epoch` must be the epoch of the start that `known` names.** A client
+  that only ever learns a generation from `LoginAccepted` has the two
+  together already. One that raises `known.generation` from somewhere
+  else, the feed for instance, must send the epoch that came with it and
+  ask for its reports from 1, or send 0. The new generation beside the
+  epoch of the one before is exactly what a twin looks like, and is
+  refused as one.
 
 ### Heartbeats and silence
 
@@ -295,7 +323,7 @@ Nobody answers it.
 
 | Offset | Size | Field | Meaning |
 |-------:|-----:|-------|---------|
-| 4 | 1 | `reason` | 0 bad credentials, 1 already logged in, 2 unsupported version, 3 server full (defined, not sent today), 4 bad sequence: `next_report` is above any report that exists, 5 wrong venue: you expect another history, 6 stale venue: you have seen a later generation of this one, 7 twin venue: you follow this history and generation under another epoch (5 to 7 are defined, not sent yet) |
+| 4 | 1 | `reason` | 0 bad credentials, 1 already logged in, 2 unsupported version, 3 server full (defined, not sent today), 4 bad sequence: `next_report` is above any report that exists, 5 wrong venue: you expect another history, 6 stale venue: you have seen a later generation of this one, 7 twin venue: you follow this history and generation under another epoch. For 5 to 7 see "Which venue". |
 | 5 | 3 | reserved | |
 
 Bad credentials covers a client id of zero or above 65,535, a client that

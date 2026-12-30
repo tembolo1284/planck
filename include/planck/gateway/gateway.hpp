@@ -125,6 +125,17 @@ struct GatewayStats {
     std::uint64_t busy = 0;
     // Logins refused because the client is not listed or its token is wrong.
     std::uint64_t bad_credentials = 0;
+    // Logins refused for the venue the client expected (wire version 5):
+    // another history, a later generation of this one, and this history
+    // and generation under another epoch. The first is the client's
+    // mistake. The other two say something about this venue, and whoever
+    // runs it should be told: see Gateway::refuses_venue().
+    std::uint64_t wrong_venue = 0;
+    std::uint64_t stale_venue = 0;
+    std::uint64_t twin_venue = 0;
+    // The latest generation of this history that any client has claimed to
+    // have seen. Zero until stale_venue is not.
+    std::uint64_t stale_venue_generation = 0;
     // Times a shard was told that a session had lost its connection. One
     // for each shard for each logged-in connection that ended.
     std::uint64_t session_closes = 0;
@@ -331,6 +342,15 @@ private:
     [[nodiscard]] bool dispatch(Connection& connection, const wire::Frame& frame,
                                 std::uint64_t ingress_tsc) noexcept;
     void on_login(Connection& connection, const wire::LoginRequest& request) noexcept;
+    // Whether this venue is the one the client means to reach. A client
+    // that names no venue is not asked. One that names a venue is refused
+    // if that is another history (WrongVenue), if it has seen a later
+    // generation than this venue's (StaleVenue), or if it follows this
+    // generation under an epoch that is not this start's (TwinVenue). An
+    // epoch of zero names no start, so it cannot show a twin. True if the
+    // login is refused, with the reason in `reason`.
+    [[nodiscard]] bool refuses_venue(const wire::LoginRequest& request,
+                                     wire::LoginRejectReason& reason) noexcept;
     void on_new_order(Connection& connection, const wire::NewOrder& order,
                       std::uint64_t ingress_tsc) noexcept;
     void on_cancel(Connection& connection, const wire::CancelOrder& cancel,
