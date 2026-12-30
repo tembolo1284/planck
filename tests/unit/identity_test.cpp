@@ -7,6 +7,7 @@
 #include <limits>
 
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -435,6 +436,259 @@ void reject_invalid_inputs() {
     CHECK(!store.is_open());
 }
 
+[[nodiscard]] RunIdentity start(
+    std::uint64_t history,
+    std::uint64_t generation,
+    std::uint64_t epoch
+) {
+    return RunIdentity{
+        HistoryId{history, ~history},
+        generation,
+        epoch
+    };
+}
+
+[[nodiscard]] ino_t inode_of(const char* path) {
+    struct stat info{};
+
+    CHECK(::stat(path, &info) == 0);
+
+    return info.st_ino;
+}
+
+// What a standby keeps of the primary it follows, and what a promotion
+// then makes of it.
+void standby_keeps_what_it_follows() {
+    TempDir dir;
+
+    CHECK(dir.ok());
+
+    const auto path = dir.file(kIdentityFile);
+    const RunIdentity fifth = start(0x1111, 5, 0xAAAA);
+    const RunIdentity seventh = start(0x1111, 7, 0xBBBB);
+
+    IdentityStore store;
+
+    // A copy that follows nothing yet: owned, and with no identity.
+    CHECK(
+        store.begin(
+            dir.path().c_str(),
+            IdentityMode::Standby
+        ) == Status::Ok
+    );
+
+    CHECK(store.is_open());
+    CHECK(store.identity() == RunIdentity{});
+    CHECK(::access(path.c_str(), F_OK) != 0);
+
+    IdentityStore other;
+
+    CHECK(
+        other.begin(
+            dir.path().c_str(),
+            IdentityMode::Standby
+        ) == Status::WouldBlock
+    );
+
+    // Half an identity is none.
+    CHECK(store.keep(RunIdentity{}) == Status::InvalidArgument);
+    CHECK(store.keep(start(0x1111, 0, 0xAAAA)) == Status::InvalidArgument);
+    CHECK(store.keep(start(0x1111, 5, 0)) == Status::InvalidArgument);
+    CHECK(store.identity() == RunIdentity{});
+    CHECK(::access(path.c_str(), F_OK) != 0);
+
+    CHECK(store.keep(fifth) == Status::Ok);
+    CHECK(store.identity() == fifth);
+
+    // The start already kept writes nothing.
+    const ino_t written = inode_of(path.c_str());
+
+    CHECK(store.keep(fifth) == Status::Ok);
+    CHECK(inode_of(path.c_str()) == written);
+
+    // A twin, an earlier generation and another history change nothing.
+    CHECK(store.keep(start(0x1111, 5, 0xCCCC)) == Status::Duplicate);
+    CHECK(store.keep(start(0x1111, 4, 0xCCCC)) == Status::OutOfRange);
+    CHECK(store.keep(start(0x2222, 9, 0xCCCC)) == Status::InvalidArgument);
+    CHECK(store.identity() == fifth);
+    CHECK(inode_of(path.c_str()) == written);
+
+    // A later generation of the same history is the one followed now.
+    CHECK(store.keep(seventh) == Status::Ok);
+    CHECK(store.identity() == seventh);
+    CHECK(inode_of(path.c_str()) != written);
+    CHECK(::access(dir.file(kIdentityTemp).c_str(), F_OK) != 0);
+
+    store.close();
+
+    // It is on the disk, exactly as it was given.
+    CHECK(
+        store.begin(
+            dir.path().c_str(),
+            IdentityMode::InspectExisting
+        ) == Status::Ok
+    );
+
+    CHECK(store.identity() == seventh);
+
+    // Only a standby's store keeps anything.
+    CHECK(store.keep(start(0x1111, 8, 0xDDDD)) == Status::InvalidArgument);
+
+    store.close();
+
+    CHECK(
+        store.begin(
+            dir.path().c_str(),
+            IdentityMode::Standby
+        ) == Status::Ok
+    );
+
+    CHECK(store.identity() == seventh);
+    CHECK(store.keep(fifth) == Status::OutOfRange);
+
+    store.close();
+
+    CHECK(store.keep(seventh) == Status::InvalidArgument);
+
+    // A venue cannot be started on the copy as if it had no identity.
+    CHECK(
+        store.begin(
+            dir.path().c_str(),
+            IdentityMode::Legacy
+        ) == Status::InvalidArgument
+    );
+
+    // A promotion is a start: the next generation of the same history,
+    // under an epoch of its own.
+    CHECK(
+        store.begin(
+            dir.path().c_str(),
+            IdentityMode::ResumeExisting
+        ) == Status::Ok
+    );
+
+    CHECK(store.identity().history == seventh.history);
+    CHECK(store.identity().generation == 8);
+    CHECK(store.identity().epoch != 0);
+    CHECK(store.identity().epoch != seventh.epoch);
+}
+
+// Journal files with no identity are an unmanaged venue's. A standby does
+// not make them part of a history.
+void standby_leaves_unowned_files_alone() {
+    TempDir dir;
+
+    CHECK(dir.ok());
+
+    const char marker = 'x';
+
+    write_bytes(
+        dir.file("shard-00.journal").c_str(),
+        &marker,
+        sizeof(marker)
+    );
+
+    IdentityStore store;
+
+    CHECK(
+        store.begin(
+            dir.path().c_str(),
+            IdentityMode::Standby
+        ) == Status::Ok
+    );
+
+    CHECK(store.keep(start(0x1111, 5, 0xAAAA)) == Status::InvalidArgument);
+    CHECK(store.identity() == RunIdentity{});
+    CHECK(::access(dir.file(kIdentityFile).c_str(), F_OK) != 0);
+    CHECK(::access(dir.file(kIdentityTemp).c_str(), F_OK) != 0);
+
+    // Once it has an identity, the files beside it are that history's.
+    TempDir owned;
+
+    CHECK(owned.ok());
+
+    IdentityStore keeper;
+
+    CHECK(
+        keeper.begin(
+            owned.path().c_str(),
+            IdentityMode::Standby
+        ) == Status::Ok
+    );
+
+    CHECK(keeper.keep(start(0x1111, 5, 0xAAAA)) == Status::Ok);
+
+    write_bytes(
+        owned.file("shard-00.journal").c_str(),
+        &marker,
+        sizeof(marker)
+    );
+
+    CHECK(keeper.keep(start(0x1111, 6, 0xBBBB)) == Status::Ok);
+    CHECK(keeper.identity() == start(0x1111, 6, 0xBBBB));
+}
+
+// A standby reads what is there with the same suspicion as a venue.
+void standby_rejects_damage() {
+    TempDir dir;
+
+    CHECK(dir.ok());
+
+    const auto path = dir.file(kIdentityFile);
+
+    IdentityStore store;
+
+    CHECK(
+        store.begin(
+            dir.path().c_str(),
+            IdentityMode::Standby
+        ) == Status::Ok
+    );
+
+    CHECK(store.keep(start(0x1111, 5, 0xAAAA)) == Status::Ok);
+
+    store.close();
+
+    // What an interrupted write leaves behind is cleared by the next.
+    const char marker = 't';
+
+    write_bytes(
+        dir.file(kIdentityTemp).c_str(),
+        &marker,
+        sizeof(marker)
+    );
+
+    CHECK(
+        store.begin(
+            dir.path().c_str(),
+            IdentityMode::Standby
+        ) == Status::Ok
+    );
+
+    CHECK(store.identity() == start(0x1111, 5, 0xAAAA));
+    CHECK(store.keep(start(0x1111, 6, 0xBBBB)) == Status::Ok);
+    CHECK(::access(dir.file(kIdentityTemp).c_str(), F_OK) != 0);
+
+    store.close();
+
+    auto bytes = read_bytes(path.c_str());
+
+    bytes[20] ^= std::byte{0x01};
+
+    write_bytes(path.c_str(), bytes.data(), bytes.size());
+
+    CHECK(
+        store.begin(
+            dir.path().c_str(),
+            IdentityMode::Standby
+        ) == Status::Protocol
+    );
+
+    CHECK(!store.is_open());
+    CHECK(store.identity() == RunIdentity{});
+    CHECK(store.keep(start(0x1111, 7, 0xCCCC)) == Status::InvalidArgument);
+}
+
 #undef CHECK
 
 }  // namespace
@@ -448,6 +702,9 @@ int main() {
     exhausted_generation();
     process_exit_releases_lock();
     reject_invalid_inputs();
+    standby_keeps_what_it_follows();
+    standby_leaves_unowned_files_alone();
+    standby_rejects_damage();
 
-    std::puts("PASS: 8 venue identity scenarios");
+    std::puts("PASS: 11 venue identity scenarios");
 }

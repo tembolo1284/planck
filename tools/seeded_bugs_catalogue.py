@@ -31,6 +31,8 @@ RECEIVER = "src/feed/receiver.cpp"
 CLIENT = "apps/planck_client.cpp"
 MDTAP = "apps/planck_mdtap.cpp"
 SUPPORT = "apps/support.cpp"
+IDENTITY = "src/journal/identity.cpp"
+IDENTITY_TESTS = "^venue_identity$"
 CLOSE_TESTS = "Shard|Flows|Seeds|Journal|apps_smoke"
 
 BUGS = [
@@ -1666,4 +1668,42 @@ BUGS = [
      "tests": "client_following_smoke",
      "find": "    if (accepted.venue.managed()) {\n        std::printf(\"venue %s\\n\"",
      "replace": "    if (!accepted.venue.managed()) {\n        std::printf(\"venue %s\\n\""},
+    {"label": "v5 standby store: a directory with no identity is refused", "file": IDENTITY,
+     "tests": IDENTITY_TESTS,
+     "find": "        if (!ok(found) && found != Status::NotFound) {",
+     "replace": "        if (!ok(found)) {"},
+    {"label": "v5 standby store: a venue's own store keeps what it is told", "file": IDENTITY,
+     "tests": IDENTITY_TESTS,
+     "find": "    if (directory_fd_ < 0 ||\n        !primary.history.valid() ||",
+     "replace": "    if (!primary.history.valid() ||"},
+    {"label": "v5 standby store: an identity with no epoch is kept", "file": IDENTITY,
+     "tests": IDENTITY_TESTS,
+     "find": "        primary.generation == 0 ||\n        primary.epoch == 0) {",
+     "replace": "        primary.generation == 0) {"},
+    {"label": "v5 standby store: another history replaces the one kept", "file": IDENTITY,
+     "tests": IDENTITY_TESTS,
+     "find": "        if (primary.history != identity_.history) {",
+     "replace": "        if (primary.history != identity_.history &&\n"
+                "            primary.generation < identity_.generation) {"},
+    {"label": "v5 standby store: the generation before the one kept replaces it",
+     "file": IDENTITY, "tests": IDENTITY_TESTS,
+     "find": "        if (primary.generation < identity_.generation) {",
+     "replace": "        if (primary.generation + 1 < identity_.generation) {"},
+    {"label": "v5 standby store: a twin is taken for the start already kept", "file": IDENTITY,
+     "tests": IDENTITY_TESTS,
+     "find": "            return primary.epoch == identity_.epoch\n"
+             "                ? Status::Ok\n                : Status::Duplicate;",
+     "replace": "            return Status::Ok;"},
+    {"label": "v5 standby store: files that no history owns are given one", "file": IDENTITY,
+     "tests": IDENTITY_TESTS,
+     "find": "                   empty_for_creation(directory_fd_);",
+     "replace": "                   Status::Ok;"},
+    {"label": "v5 standby store: the epoch on the disk is not the primary's", "file": IDENTITY,
+     "tests": IDENTITY_TESTS,
+     "find": "    record.epoch = primary.epoch;",
+     "replace": "    record.epoch = primary.epoch + 1;"},
+    {"label": "v5 standby store: what was kept is forgotten until the next start",
+     "file": IDENTITY, "tests": IDENTITY_TESTS,
+     "find": "    identity_ = primary;\n",
+     "replace": ""},
 ]

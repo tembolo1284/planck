@@ -355,11 +355,12 @@ Status IdentityStore::begin(
         (mode != IdentityMode::CreateNew &&
          mode != IdentityMode::ResumeExisting &&
          mode != IdentityMode::Legacy &&
-         mode != IdentityMode::InspectExisting)) {
+         mode != IdentityMode::InspectExisting &&
+         mode != IdentityMode::Standby)) {
         return Status::InvalidArgument;
     }
 
-    const Fd dir{
+    Fd dir{
         ::open(
             directory,
             O_RDONLY | O_DIRECTORY |
@@ -432,6 +433,27 @@ Status IdentityStore::begin(
         dir.get(),
         record
     );
+
+    // A copy that follows nothing yet has no identity. Anything else
+    // that is wrong with the file is as wrong here as anywhere.
+    if (mode == IdentityMode::Standby) {
+        if (!ok(found) && found != Status::NotFound) {
+            return found;
+        }
+
+        if (ok(found)) {
+            identity_ = RunIdentity{
+                record.history,
+                record.generation,
+                record.epoch
+            };
+        }
+
+        directory_fd_ = dir.release();
+        lock_fd_ = lock.release();
+
+        return Status::Ok;
+    }
 
     // Offline inspection acquires exclusive ownership
     // without advancing the venue generation.
@@ -520,7 +542,59 @@ Status IdentityStore::begin(
     return Status::Ok;
 }
 
+Status IdentityStore::keep(
+    const RunIdentity& primary
+) noexcept {
+    if (directory_fd_ < 0 ||
+        !primary.history.valid() ||
+        primary.generation == 0 ||
+        primary.epoch == 0) {
+        return Status::InvalidArgument;
+    }
+
+    if (identity_.history.valid()) {
+        if (primary.history != identity_.history) {
+            return Status::InvalidArgument;
+        }
+
+        if (primary.generation < identity_.generation) {
+            return Status::OutOfRange;
+        }
+
+        if (primary.generation == identity_.generation) {
+            return primary.epoch == identity_.epoch
+                ? Status::Ok
+                : Status::Duplicate;
+        }
+    } else if (const Status status =
+                   empty_for_creation(directory_fd_);
+               !ok(status)) {
+        return status;
+    }
+
+    IdentityRecord record{};
+
+    record.history = primary.history;
+    record.generation = primary.generation;
+    record.epoch = primary.epoch;
+
+    if (const Status status =
+            publish(directory_fd_, record);
+        !ok(status)) {
+        return status;
+    }
+
+    identity_ = primary;
+
+    return Status::Ok;
+}
+
 void IdentityStore::close() noexcept {
+    if (directory_fd_ >= 0) {
+        static_cast<void>(::close(directory_fd_));
+        directory_fd_ = -1;
+    }
+
     if (lock_fd_ >= 0) {
         static_cast<void>(::close(lock_fd_));
         lock_fd_ = -1;

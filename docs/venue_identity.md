@@ -126,6 +126,40 @@ starts.
 Existing legacy replication and promotion continue to work between
 updated binaries without managed identity.
 
+## A standby's copy
+
+Wire version 5 has a standby keep the identity of the primary it follows
+(step V3 of [wire_v5.md](wire_v5.md), S-49). The identity store has a mode
+for that, `IdentityMode::Standby`, and one call, `keep()`.
+
+A store opened in that mode takes the same lock as a venue. It reads
+`venue.identity` if there is one and changes nothing. A directory with no
+identity is not an error: the copy follows nothing yet.
+
+`keep()` records which start the copy follows: the history, the generation
+and the epoch, exactly as the primary's own file has them. It is on the
+disk before the call returns.
+
+- The first identity is kept only in a directory that holds nothing else,
+  as `--identity create` requires. Journal files with no identity are an
+  unmanaged venue's, and are never made part of a history.
+- After that, only a later generation of the same history replaces what is
+  kept.
+- The start already kept writes nothing.
+- Another history, an earlier generation, and the generation kept under
+  another epoch are each refused with a status of their own. A refusal
+  changes nothing.
+
+So a standby's `venue.identity` is the primary's, byte for byte, as its
+journal files are. Taking over is `planckd --identity resume` on that
+directory: the next generation of the same history, under a new epoch.
+Legacy mode refuses the directory, as it refuses any managed one, so the
+copy cannot be started as a venue with no identity.
+
+Nothing calls `keep()` yet. `planck-standby` still opens its directory in
+legacy mode, and managed mode still refuses `--replicate`. Both change
+with replication link version 2.
+
 ## Resume validation
 
 Resume requires all expected shard files to exist.
@@ -203,3 +237,9 @@ ctest --preset gcc-release \
 The end-to-end test verifies local ownership, abrupt termination,
 journal replay, stable history ID, increasing generation,
 changing epochs and recovery of prior execution reports.
+
+`venue_identity` runs eleven scenarios without GoogleTest. Three of them
+are the standby's: what it keeps and what it refuses, files that no
+history owns, and a damaged identity file. The first ends with a
+promotion, a resume on the copy, and checks that it is the next
+generation of the history kept.

@@ -74,7 +74,7 @@ gain it.
 | `LoginRejected` | same | same | Three more reasons: `WrongVenue`, `StaleVenue` and `TwinVenue`. |
 | `SnapshotBegin` | 24 | 56 | Adds the `VenueId` and the epoch of the venue that made the snapshot. (Revised: 48 without the epoch.) |
 | `ReplayBegin` | 24 | 56 | Adds the `VenueId` and the epoch of the venue that kept the messages. (Revised: 48 without the epoch.) |
-| Replication `Hello` | 16 | 40 | Link version 2. Each end sends one, with its `VenueId`. Two more verdicts: `WrongHistory` and `Stale`. |
+| Replication `Hello` | 16 | 48 | Link version 2. Each end sends one, with its `VenueId` and its epoch. Three more verdicts: `WrongHistory`, `Stale` and `Twin`. (Revised: 40 without the epoch, and two verdicts. S-49.) |
 
 Messages not listed keep their layout. The journal stays at format 3.
 
@@ -96,7 +96,9 @@ subscriber can refuse what it does not speak.
 3. **A standby keeps the primary's identity.** `planck-standby` writes the
    history and the generation it was sent into its own `venue.identity`,
    durably, before it acknowledges a record. Managed identity is then
-   allowed together with `--replicate`.
+   allowed together with `--replicate`. Revised: it writes the epoch as
+   well, so the file is the primary's own, and a standby can tell a twin
+   as any other consumer does (S-49).
 4. **On the replication link the lower generation loses.** A primary that
    meets a standby with a higher generation of its own history is stale. It
    says so and stops, as a venue whose journal fails does (S-37). A standby
@@ -244,7 +246,7 @@ Who uses it so far:
 |-----:|-------|------|-------|
 | V1 | planck | `VenueId` in the wire types and both codecs, the feed header, login and recovery messages, version 5 fixtures, `planck-wire` 0.5.0 | done. Both codecs speak version 5 with the epoch beside the identity, against the same fixtures. |
 | V2 | planck | The gateway, publisher, recovery service and the programs in `apps/` fill in and check the identity and the epoch, twins included. `planckd` goes on printing, in its startup identity line, the epoch it will put on the wire. faraday runs its drills against this step alone: it needs `planckd`, `planck-state-audit` and `planck-replay`, and does not wait for V4 | V2a done: the venue fills. The gateway names the venue in every `LoginAccepted`, the publisher in every datagram with the epoch beside it, and the recovery service at the head of every snapshot and replay. `planckd` takes all of it from one place, so the epoch in its startup line is the epoch on all three, and an unmanaged venue names one start on all three as well. `wire_identity_smoke.py` reads it off raw sockets. V2b under way: the venue refuses at login as rule 5 says, with `WrongVenue`, `StaleVenue` and `TwinVenue`, and warns its operator of the last two. The same script logs in against a real `planckd` to see each. The consumers' rules are one function in both codecs, `Following`, tested against one file of cases (`planck-wire` 0.5.1). The feed receiver and `planck-mdtap` keep them (S-47), and `feed_following_smoke.py` runs the tap beside a real `planckd` through a restart. `planck-client` tells the venue what it expects and judges the answer (S-48), and `client_following_smoke.py` runs it against a real `planckd` and against a venue that lets anybody in. V2 is done. |
-| V3 | planck | Replication link version 2, the standby keeps the identity, `--identity` with `--replicate`, the generation committed before any port opens | |
+| V3 | planck | Replication link version 2, the standby keeps the identity, `--identity` with `--replicate`, the generation committed before any port opens | V3a done: the identity store has a standby's mode and `keep()`, which writes the primary's history, generation and epoch durably and refuses another history, an earlier generation and a twin (S-49). Nothing calls it yet: the link is still version 1. |
 | V4 | maxwell, pauli, faraday | The consumers move to version 5 and follow the rules above | |
 
 Every consumer breaks at V1 and is whole again at V4. Until then they pin
