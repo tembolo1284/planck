@@ -73,6 +73,33 @@ void explain(replication::Verdict why, std::uint16_t shard) noexcept {
             std::fprintf(stderr, "planck-standby: the primary speaks another version of the "
                                  "replication protocol. Use the same build for both.\n");
             break;
+        case replication::Verdict::WrongHistory:
+            std::fprintf(stderr,
+                         "planck-standby: this copy and the primary are not one history. "
+                         "Either they have different identities, or one has an identity and "
+                         "the other none, or the files here were written without one. "
+                         "Nothing here was changed. To follow that primary, start again "
+                         "with an empty --journal directory.\n");
+            break;
+        case replication::Verdict::Stale:
+            std::fprintf(stderr,
+                         "planck-standby: the primary is an earlier generation than this "
+                         "copy has followed. It is a venue that was replaced, and it should "
+                         "not be trading. Nothing here was changed.\n");
+            break;
+        case replication::Verdict::Twin:
+            std::fprintf(stderr,
+                         "planck-standby: the primary is the generation this copy follows, "
+                         "under another epoch. Two venues were started from one copy of the "
+                         "files, and nothing on the link says which is the rightful one. "
+                         "Nothing here was changed.\n");
+            break;
+        case replication::Verdict::Unmanaged:
+            std::fprintf(stderr,
+                         "planck-standby: the primary was started without --identity. "
+                         "Nothing would tell this copy from another venue's. To follow it "
+                         "all the same, give --allow-unmanaged.\n");
+            break;
         case replication::Verdict::Go:
             break;
     }
@@ -97,6 +124,11 @@ int run(net::Endpoint primary, std::string_view directory, std::uint32_t sync_ms
     config.primary = primary;
     config.directory = directory;
     config.sync_interval = core::Nanos{std::uint64_t{sync_ms} * 1'000'000};
+    // Until this program has a store to keep an identity in and an option
+    // to say otherwise, which is the next step, it follows what it always
+    // followed: a venue with no identity. planckd does not yet let a venue
+    // that has one be followed.
+    config.allow_unmanaged = true;
     // Too big for the stack.
     const std::unique_ptr<replication::Receiver> receiver{new replication::Receiver};
     if (const Status status = receiver->init(config); !ok(status)) {

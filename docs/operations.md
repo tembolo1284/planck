@@ -513,6 +513,11 @@ real machines has not been measured (W-135).
 | `REFUSED: UnknownShard` | The primary's shards are not the ones this copy was made from. | It is another venue, or the primary was started with other options. |
 | `REFUSED: BadVersion` | The two programs are different builds. | Use the same build for both. |
 
+The link is at version 2 (S-50). A standby of an older build, which
+speaks version 1, is told `BadVersion` by a newer primary. A newer
+standby gets no answer from an older primary, which hangs up on a
+greeting it cannot read, and goes on trying (W-143).
+
 To make a fresh standby, give it an empty directory. It is sent the whole
 journal.
 

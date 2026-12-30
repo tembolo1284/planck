@@ -118,7 +118,9 @@ It does not provide cross-host fencing.
 
 Managed mode requires --durable and currently refuses --replicate.
 
-Identity metadata is not carried by the old replication protocol.
+Replication link version 2 carries the identity (S-50), and version 1
+is no longer spoken: both ends must be the same build. The programs do
+not use it yet, so the refusal above stands for one more step.
 
 The recorder's new directory entries are synced before order entry
 starts.
@@ -156,9 +158,11 @@ directory: the next generation of the same history, under a new epoch.
 Legacy mode refuses the directory, as it refuses any managed one, so the
 copy cannot be started as a venue with no identity.
 
-Nothing calls `keep()` yet. `planck-standby` still opens its directory in
-legacy mode, and managed mode still refuses `--replicate`. Both change
-with replication link version 2.
+The replication receiver calls `keep()` with what the primary says it
+is, once it has judged the primary to be one to follow and before it
+takes anything else from it (S-50). `planck-standby` does not give its
+receiver a store yet: it still opens its directory in legacy mode, and
+managed mode still refuses `--replicate`. Both change in the next step.
 
 ## Resume validation
 

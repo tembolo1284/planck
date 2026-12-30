@@ -13,6 +13,7 @@
 
 #include "planck/engine/shard.hpp"
 #include "planck/journal/format.hpp"
+#include "planck/journal/identity.hpp"
 #include "planck/journal/recorder.hpp"
 #include "planck/journal/replay.hpp"
 #include "planck/net/socket.hpp"
@@ -63,6 +64,10 @@ struct Primary {
     // start().
     WaitFor wait_for = WaitFor::Nothing;
     core::Nanos patience{0};
+    // Which venue it is and which start of it. All zero: one started
+    // without an identity. Set before start().
+    wire::VenueId venue{};
+    std::uint64_t epoch = 0;
 
     static engine::ShardConfig config(std::uint8_t id) {
         engine::ShardConfig made = test::small_shard();
@@ -116,6 +121,8 @@ struct Primary {
         sender_config.clock = test_clock;
         sender_config.wait_for = wait_for;
         sender_config.patience = patience;
+        sender_config.venue = venue;
+        sender_config.epoch = epoch;
         if (wait_for != WaitFor::Nothing) {
             sender_config.commit = pointers;
         }
@@ -172,6 +179,8 @@ protected:
         config.directory = standby_dir_.path();
         config.sync_interval = sync_interval;
         config.clock = test_clock;
+        // The venue here has no identity. Those that have one are below.
+        config.allow_unmanaged = true;
         auto made = std::make_unique<Receiver>();
         EXPECT_EQ(made->init(config), Status::Ok);
         return made;
@@ -553,6 +562,29 @@ protected:
         }
         return false;
     }
+    // What the primary said last before it hung up.
+    Verdict last_verdict(net::Socket& socket) {
+        Verdict verdict = Verdict::Go;
+        std::array<std::byte, 8192> buffer{};
+        std::size_t have = 0;
+        const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (std::chrono::steady_clock::now() < give_up) {
+            static_cast<void>(primary_.sender->poll());
+            const net::IoResult result = socket.receive(std::span{buffer}.subspan(have));
+            if (result.status == Status::Ok) {
+                have += result.bytes;
+            } else if (result.status != Status::WouldBlock) {
+                break;
+            }
+        }
+        // Whatever came, the verdict is the last sixteen bytes of it.
+        VerdictMessage message;
+        if (have >= sizeof(message)) {
+            std::memcpy(&message, buffer.data() + have - sizeof(message), sizeof(message));
+            verdict = message.verdict;
+        }
+        return verdict;
+    }
     // Get as far as being sent records, as a real standby with nothing.
     void attach(net::Socket& socket) {
         send(socket, Hello{});
@@ -602,26 +634,7 @@ TEST_F(ReplicationStrangers, ThePrimarySaysWhyBeforeItHangsUp) {
         change(hello, position);
         send(socket, hello);
         send(socket, position);
-        Verdict verdict = Verdict::Go;
-        std::array<std::byte, 8192> buffer{};
-        std::size_t have = 0;
-        const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-        while (std::chrono::steady_clock::now() < give_up) {
-            static_cast<void>(primary_.sender->poll());
-            const net::IoResult result = socket.receive(std::span{buffer}.subspan(have));
-            if (result.status == Status::Ok) {
-                have += result.bytes;
-            } else if (result.status != Status::WouldBlock) {
-                break;
-            }
-        }
-        // Whatever came, the verdict is the last sixteen bytes of it.
-        VerdictMessage message;
-        if (have >= sizeof(message)) {
-            std::memcpy(&message, buffer.data() + have - sizeof(message), sizeof(message));
-            verdict = message.verdict;
-        }
-        return verdict;
+        return last_verdict(socket);
     };
     EXPECT_EQ(verdict_for([](Hello& hello, Position&) { hello.version = 9; }),
               Verdict::BadVersion);
@@ -635,6 +648,29 @@ TEST_F(ReplicationStrangers, ThePrimarySaysWhyBeforeItHangsUp) {
               }),
               Verdict::Diverged);
     EXPECT_FALSE(primary_.sender->following());
+}
+
+TEST_F(ReplicationStrangers, AStandbyOfTheFirstLinkVersionIsToldSo) {
+    // All a version 1 standby ever said: sixteen bytes.
+    net::Socket socket = dial();
+    Preamble old;
+    old.head = Head{sizeof(Preamble), Type::Hello, {}};
+    old.magic = kMagic;
+    old.version = 1;
+    send(socket, old);
+    EXPECT_EQ(last_verdict(socket), Verdict::BadVersion);
+    EXPECT_EQ(primary_.sender->stats().protocol_errors, 0U);
+    EXPECT_FALSE(primary_.sender->following());
+
+    // A Hello of this version that is cut short is no Hello.
+    net::Socket cut = dial();
+    Preamble half;
+    half.head = Head{sizeof(Preamble), Type::Hello, {}};
+    half.magic = kMagic;
+    half.version = kVersion;
+    send(cut, half);
+    EXPECT_TRUE(hung_up(cut));
+    EXPECT_EQ(primary_.sender->stats().protocol_errors, 1U);
 }
 
 TEST_F(ReplicationStrangers, AnAckForMoreThanWasSentEndsTheLink) {
@@ -700,6 +736,7 @@ protected:
             static_cast<void>(net::tcp_accept(listener_, link_, peer));
         }
         ASSERT_TRUE(link_.valid());
+        say(Hello{});
         Bytes layout(sizeof(Layout) + sizeof(header_));
         Layout head;
         head.shards = 1;
@@ -798,6 +835,405 @@ TEST_F(ReplicationImpostor, AnythingElseEndsTheLinkAndTheStandbyTriesAgain) {
     EXPECT_FALSE(receiver->following());
     EXPECT_FALSE(receiver->refused());
     EXPECT_EQ(receiver->stats().failures, 1U);
+}
+
+// ---- which venue a standby follows (wire version 5, step V3) ----
+
+constexpr wire::VenueId kVenue{.history_high = 0xA1A1, .history_low = 0xB2B2, .generation = 5};
+constexpr std::uint64_t kEpoch = 0xE5E5;
+
+journal::RunIdentity start_of(const wire::VenueId& venue, std::uint64_t epoch) {
+    return journal::RunIdentity{journal::HistoryId{venue.history_high, venue.history_low},
+                                venue.generation, epoch};
+}
+wire::VenueId generation(std::uint64_t number) {
+    wire::VenueId venue = kVenue;
+    venue.generation = number;
+    return venue;
+}
+
+// A venue with an identity, and a standby whose directory has a store to
+// keep one in.
+class ReplicationIdentity : public ReplicationTest {
+protected:
+    void SetUp() override {
+        g_now = 1000 * kSecond;
+        ASSERT_TRUE(primary_dir_.ok() && standby_dir_.ok());
+        primary_.venue = kVenue;
+        primary_.epoch = kEpoch;
+        ASSERT_EQ(primary_.start(primary_dir_.path()), Status::Ok);
+        ASSERT_EQ(store_.begin(standby_dir_.path().c_str(), journal::IdentityMode::Standby),
+                  Status::Ok);
+    }
+
+    // The venue stops and starts again on its journal and where it was
+    // listening, as the start it is told to be.
+    void restart(const wire::VenueId& venue, std::uint64_t epoch) {
+        const net::Endpoint where = primary_.endpoint;
+        primary_ = Primary{};
+        primary_.venue = venue;
+        primary_.epoch = epoch;
+        ASSERT_EQ(primary_.start(primary_dir_.path(), where), Status::Ok);
+    }
+
+    std::unique_ptr<Receiver> keeper(journal::IdentityStore* store, bool allow_unmanaged = false,
+                                     net::Endpoint primary = {}) {
+        ReceiverConfig config;
+        config.primary = (primary.port != 0) ? primary : primary_.endpoint;
+        config.directory = standby_dir_.path();
+        config.sync_interval = core::Nanos{0};
+        config.clock = test_clock;
+        config.identity = store;
+        config.allow_unmanaged = allow_unmanaged;
+        auto made = std::make_unique<Receiver>();
+        EXPECT_EQ(made->init(config), Status::Ok);
+        return made;
+    }
+    std::unique_ptr<Receiver> keeper() { return keeper(&store_); }
+
+    // A standby that followed the fixture's venue for a while and stopped.
+    void follow_and_stop() {
+        const auto receiver = keeper();
+        primary_.trade(200);
+        converse(primary_, *receiver);
+        ASSERT_TRUE(receiver->following());
+        receiver->finish();
+        ASSERT_EQ(store_.identity(), start_of(kVenue, kEpoch));
+        before_ = file_bytes(standby_file(0));
+    }
+    // Let a standby meet the venue, which it must refuse for `why`,
+    // changing nothing it holds.
+    void expect_refused(Verdict why) {
+        const journal::RunIdentity held = store_.identity();
+        const auto receiver = keeper();
+        primary_.trade(50);
+        converse(primary_, *receiver);
+        ASSERT_TRUE(receiver->refused());
+        EXPECT_EQ(receiver->why(), why);
+        EXPECT_FALSE(receiver->following());
+        EXPECT_EQ(store_.identity(), held);
+        EXPECT_EQ(file_bytes(standby_file(0)), before_);
+        EXPECT_EQ(receiver->stats().records, 0U);
+    }
+
+    journal::IdentityStore store_;
+    Bytes before_;
+};
+
+TEST_F(ReplicationIdentity, AStandbyKeepsThePrimarysIdentityBeforeItSaysARecordHasCome) {
+    const auto receiver = keeper();
+    EXPECT_EQ(store_.identity(), journal::RunIdentity{});
+    EXPECT_FALSE(receiver->follows().started);
+    primary_.trade(300);
+    for (int i = 0; i < 20'000 && !receiver->following(); ++i) {
+        talk(primary_, *receiver);
+        if (receiver->shards() != 0 || primary_.sender->standby_written(0) != 0) {
+            ASSERT_EQ(store_.identity(), start_of(kVenue, kEpoch))
+                << "it took the primary's journal before it had kept the primary's identity";
+        }
+    }
+    ASSERT_TRUE(receiver->following());
+    EXPECT_EQ(store_.identity(), start_of(kVenue, kEpoch));
+    EXPECT_TRUE(receiver->follows().started);
+    EXPECT_EQ(receiver->follows().venue, kVenue);
+    EXPECT_EQ(receiver->follows().epoch, kEpoch);
+    converse(primary_, *receiver);
+    expect_same_files();
+    EXPECT_TRUE(std::filesystem::exists(standby_dir_.file(journal::kIdentityFile)));
+}
+
+TEST_F(ReplicationIdentity, AVenueStartedOnTheCopyIsTheNextGenerationOfTheSameHistory) {
+    follow_and_stop();
+    store_.close();
+    ASSERT_EQ(store_.begin(standby_dir_.path().c_str(), journal::IdentityMode::Legacy),
+              Status::InvalidArgument)
+        << "the copy was taken for a venue with no identity";
+    ASSERT_EQ(store_.begin(standby_dir_.path().c_str(), journal::IdentityMode::ResumeExisting),
+              Status::Ok);
+    EXPECT_EQ(store_.identity().history, start_of(kVenue, kEpoch).history);
+    EXPECT_EQ(store_.identity().generation, kVenue.generation + 1);
+    EXPECT_NE(store_.identity().epoch, kEpoch);
+}
+
+TEST_F(ReplicationIdentity, TheSameStartIsFollowedAgain) {
+    follow_and_stop();
+    const auto receiver = keeper();
+    primary_.trade(100);
+    converse(primary_, *receiver);
+    ASSERT_TRUE(receiver->following());
+    EXPECT_FALSE(receiver->refused());
+    EXPECT_EQ(store_.identity(), start_of(kVenue, kEpoch));
+    expect_same_files();
+}
+
+TEST_F(ReplicationIdentity, ALaterGenerationIsFollowedAndIsTheOneKept) {
+    const auto receiver = keeper();
+    primary_.trade(200);
+    converse(primary_, *receiver);
+    ASSERT_TRUE(receiver->following());
+
+    // The venue starts again on its journal: the next generation.
+    restart(generation(6), 0xE6E6);
+    primary_.trade(100);
+    for (int i = 0; i < 50 && store_.identity().generation != 6; ++i) {
+        g_now += kSecond;  // long enough for the standby to try again
+        converse(primary_, *receiver);
+    }
+    ASSERT_FALSE(receiver->refused());
+    ASSERT_TRUE(receiver->following());
+    EXPECT_EQ(store_.identity(), start_of(generation(6), 0xE6E6));
+    EXPECT_EQ(receiver->follows().venue, generation(6));
+    EXPECT_EQ(receiver->follows().epoch, 0xE6E6U);
+    expect_same_files();
+
+    // And a standby that starts on that copy holds it to generation 6.
+    receiver->finish();
+    before_ = file_bytes(standby_file(0));
+    restart(kVenue, kEpoch);
+    expect_refused(Verdict::Stale);
+}
+
+TEST_F(ReplicationIdentity, AnEarlierGenerationThanTheOneFollowedIsRefused) {
+    follow_and_stop();
+    restart(generation(4), 0xE4E4);
+    expect_refused(Verdict::Stale);
+}
+
+TEST_F(ReplicationIdentity, TheGenerationFollowedUnderAnotherEpochIsRefused) {
+    follow_and_stop();
+    restart(kVenue, kEpoch + 1);
+    expect_refused(Verdict::Twin);
+}
+
+TEST_F(ReplicationIdentity, AnotherHistoryIsRefused) {
+    follow_and_stop();
+    wire::VenueId other = generation(9);
+    other.history_low += 1;
+    restart(other, kEpoch);
+    expect_refused(Verdict::WrongHistory);
+}
+
+TEST_F(ReplicationIdentity, ACopyWithAnIdentityDoesNotFollowAVenueWithNone) {
+    follow_and_stop();
+    restart(wire::VenueId{}, 77);
+    expect_refused(Verdict::WrongHistory);
+
+    // Not even when it is told that a venue with no identity will do.
+    const auto receiver = keeper(&store_, true);
+    converse(primary_, *receiver);
+    ASSERT_TRUE(receiver->refused());
+    EXPECT_EQ(receiver->why(), Verdict::WrongHistory);
+    EXPECT_EQ(file_bytes(standby_file(0)), before_);
+}
+
+TEST_F(ReplicationIdentity, AVenueWithNoIdentityIsFollowedOnlyByAStandbyToldToAllowOne) {
+    restart(wire::VenueId{}, 77);
+    primary_.trade(50);
+    {
+        const auto receiver = keeper();
+        converse(primary_, *receiver);
+        ASSERT_TRUE(receiver->refused());
+        EXPECT_EQ(receiver->why(), Verdict::Unmanaged);
+        EXPECT_EQ(receiver->shards(), 0U);
+        EXPECT_FALSE(std::filesystem::exists(standby_file(0))) << "it began a copy all the same";
+    }
+    const auto receiver = keeper(&store_, true);
+    converse(primary_, *receiver);
+    ASSERT_TRUE(receiver->following());
+    expect_same_files();
+    EXPECT_EQ(store_.identity(), journal::RunIdentity{}) << "it made up an identity";
+    EXPECT_FALSE(std::filesystem::exists(standby_dir_.file(journal::kIdentityFile)));
+    EXPECT_TRUE(receiver->follows().started);
+}
+
+TEST_F(ReplicationIdentity, FilesThatNoHistoryOwnsAreNotGivenOne) {
+    // The copy was made from a venue with no identity.
+    {
+        Primary plain;
+        test::TempDir elsewhere;
+        ASSERT_TRUE(elsewhere.ok());
+        ASSERT_EQ(plain.start(elsewhere.path()), Status::Ok);
+        plain.trade(50);
+        const auto receiver = keeper(&store_, true, plain.endpoint);
+        converse(plain, *receiver);
+        ASSERT_TRUE(receiver->following());
+        receiver->finish();
+    }
+    before_ = file_bytes(standby_file(0));
+    ASSERT_GT(before_.size(), sizeof(journal::FileHeader));
+    expect_refused(Verdict::WrongHistory);
+    EXPECT_FALSE(std::filesystem::exists(standby_dir_.file(journal::kIdentityFile)));
+}
+
+TEST_F(ReplicationIdentity, AStandbyThatKeepsNoIdentityFollowsOnlyAVenueWithNone) {
+    const auto receiver = keeper(nullptr, true);
+    primary_.trade(50);
+    converse(primary_, *receiver);
+    ASSERT_TRUE(receiver->refused());
+    EXPECT_EQ(receiver->why(), Verdict::WrongHistory);
+    EXPECT_EQ(receiver->shards(), 0U);
+}
+
+TEST_F(ReplicationIdentity, ThePrimarySaysWhoItIsBeforeAnythingElse) {
+    net::Socket socket;
+    ASSERT_EQ(net::tcp_connect(primary_.endpoint, socket), Status::Ok);
+    const Hello mine;
+    ASSERT_EQ(socket.send({reinterpret_cast<const std::byte*>(&mine), sizeof(mine)}).bytes,
+              sizeof(mine));
+    std::array<std::byte, 4096> buffer{};
+    std::size_t have = 0;
+    for (int i = 0; i < 20'000 && have < sizeof(Hello) + sizeof(Layout); ++i) {
+        static_cast<void>(primary_.sender->poll());
+        const net::IoResult result = socket.receive(std::span{buffer}.subspan(have));
+        if (result.status == Status::Ok) {
+            have += result.bytes;
+        }
+    }
+    const Frame first = next_frame({buffer.data(), have});
+    ASSERT_EQ(first.state, Frame::State::Whole);
+    ASSERT_EQ(first.head.type, Type::Hello);
+    Hello theirs;
+    ASSERT_TRUE(unpack(first, theirs));
+    EXPECT_EQ(theirs.magic, kMagic);
+    EXPECT_EQ(theirs.version, kVersion);
+    EXPECT_EQ(theirs.venue, kVenue);
+    EXPECT_EQ(theirs.epoch, kEpoch);
+    const Frame second = next_frame({buffer.data() + sizeof(Hello), have - sizeof(Hello)});
+    EXPECT_EQ(second.head.type, Type::Layout);
+}
+
+// A socket that speaks for a primary, to a standby that keeps an identity.
+class ReplicationGreeting : public ReplicationImpostor {
+protected:
+    void SetUp() override {
+        ReplicationImpostor::SetUp();
+        ASSERT_EQ(store_.begin(standby_dir_.path().c_str(), journal::IdentityMode::Standby),
+                  Status::Ok);
+    }
+    std::unique_ptr<Receiver> keeper() {
+        ReceiverConfig config;
+        config.primary = impostor_;
+        config.directory = standby_dir_.path();
+        config.sync_interval = core::Nanos{0};
+        config.clock = test_clock;
+        config.identity = &store_;
+        auto made = std::make_unique<Receiver>();
+        EXPECT_EQ(made->init(config), Status::Ok);
+        return made;
+    }
+    // Take the standby's connection and read what it says first.
+    Hello greeted_by(Receiver& receiver) {
+        Hello hello;
+        hello.magic = 0;
+        for (int i = 0; i < 2000 && !link_.valid(); ++i) {
+            static_cast<void>(receiver.poll());
+            net::Endpoint peer;
+            static_cast<void>(net::tcp_accept(listener_, link_, peer));
+        }
+        EXPECT_TRUE(link_.valid());
+        std::array<std::byte, sizeof(Hello)> bytes{};
+        std::size_t have = 0;
+        for (int i = 0; i < 20'000 && have < bytes.size(); ++i) {
+            static_cast<void>(receiver.poll());
+            const net::IoResult result = link_.receive(std::span{bytes}.subspan(have));
+            if (result.status == Status::Ok) {
+                have += result.bytes;
+            }
+        }
+        EXPECT_EQ(have, bytes.size());
+        if (have == bytes.size()) {
+            std::memcpy(&hello, bytes.data(), sizeof(hello));
+        }
+        return hello;
+    }
+    Hello as(const wire::VenueId& venue, std::uint64_t epoch) {
+        Hello hello;
+        hello.venue = venue;
+        hello.epoch = epoch;
+        return hello;
+    }
+    void say_layout() {
+        Bytes layout(sizeof(Layout) + sizeof(header_));
+        Layout head;
+        head.shards = 1;
+        head.head.length = static_cast<std::uint32_t>(layout.size());
+        std::memcpy(layout.data(), &head, sizeof(head));
+        std::memcpy(layout.data() + sizeof(head), &header_, sizeof(header_));
+        say(layout);
+    }
+
+    journal::IdentityStore store_;
+};
+
+TEST_F(ReplicationGreeting, AStandbySaysWhichStartItsCopyFollows) {
+    {
+        // A copy that has followed nothing names nothing.
+        const auto receiver = keeper();
+        const Hello hello = greeted_by(*receiver);
+        EXPECT_EQ(hello.head.length, sizeof(Hello));
+        EXPECT_EQ(hello.head.type, Type::Hello);
+        EXPECT_EQ(hello.magic, kMagic);
+        EXPECT_EQ(hello.version, kVersion);
+        EXPECT_EQ(hello.venue, wire::VenueId{});
+        EXPECT_EQ(hello.epoch, 0U);
+    }
+    link_.close();
+    ASSERT_EQ(store_.keep(start_of(kVenue, kEpoch)), Status::Ok);
+    const auto receiver = keeper();
+    const Hello hello = greeted_by(*receiver);
+    EXPECT_EQ(hello.venue, kVenue);
+    EXPECT_EQ(hello.epoch, kEpoch);
+}
+
+TEST_F(ReplicationGreeting, APrimaryOfAnotherLinkVersionIsRefused) {
+    const auto receiver = keeper();
+    static_cast<void>(greeted_by(*receiver));
+    Hello hello = as(kVenue, kEpoch);
+    hello.version = kVersion + 1;
+    say(hello);
+    settle(*receiver);
+    ASSERT_TRUE(receiver->refused());
+    EXPECT_EQ(receiver->why(), Verdict::BadVersion);
+    EXPECT_EQ(store_.identity(), journal::RunIdentity{});
+}
+
+TEST_F(ReplicationGreeting, APrimaryThatNamesNoStartIsNotFollowed) {
+    const auto receiver = keeper();
+    static_cast<void>(greeted_by(*receiver));
+    say(as(kVenue, 0));  // a history and a generation, and no epoch
+    say_layout();
+    settle(*receiver);
+    EXPECT_FALSE(receiver->refused()) << "it is senseless, not another venue";
+    EXPECT_FALSE(receiver->following());
+    EXPECT_EQ(receiver->stats().failures, 1U);
+    EXPECT_EQ(receiver->shards(), 0U);
+    EXPECT_EQ(store_.identity(), journal::RunIdentity{});
+}
+
+TEST_F(ReplicationGreeting, ALayoutBeforeThePrimarySaysWhoItIsEndsTheLink) {
+    const auto receiver = keeper();
+    static_cast<void>(greeted_by(*receiver));
+    say_layout();
+    settle(*receiver);
+    EXPECT_FALSE(receiver->refused());
+    EXPECT_FALSE(receiver->following());
+    EXPECT_EQ(receiver->stats().failures, 1U);
+    EXPECT_EQ(receiver->shards(), 0U);
+    EXPECT_FALSE(std::filesystem::exists(standby_file(0)));
+}
+
+TEST_F(ReplicationGreeting, WhatThePrimarySaysItIsIsKeptBeforeItsLayoutIsTaken) {
+    const auto receiver = keeper();
+    static_cast<void>(greeted_by(*receiver));
+    say(as(kVenue, kEpoch));
+    settle(*receiver);
+    EXPECT_EQ(store_.identity(), start_of(kVenue, kEpoch));
+    EXPECT_EQ(receiver->shards(), 0U);
+    EXPECT_FALSE(std::filesystem::exists(standby_file(0)));
+    say_layout();
+    settle(*receiver);
+    EXPECT_EQ(receiver->shards(), 1U);
+    EXPECT_FALSE(receiver->refused());
 }
 
 // ---- the two ends, each as it starts ----
@@ -1140,6 +1576,7 @@ TEST_F(ReplicationWaiting, AStandbyThatComesBackWithLessDoesNotTakeTheMarkBack) 
     config.directory = empty.path();
     config.sync_interval = core::Nanos{0};
     config.clock = test_clock;
+    config.allow_unmanaged = true;
     Receiver second;
     ASSERT_EQ(second.init(config), Status::Ok);
     for (int i = 0; i < 4000 && !primary_.sender->following(); ++i) {
@@ -1201,6 +1638,27 @@ TEST(ReplicationConfig, ASenderRejectsWhatItCannotWorkWith) {
     EXPECT_EQ(init_with([](SenderConfig& c) { c.timeout = c.heartbeat; }), Status::InvalidArgument);
     EXPECT_EQ(init_with([](SenderConfig& c) { c.heartbeat = core::Nanos{0}; }),
               Status::InvalidArgument);
+    // A venue with an identity names a start: a generation and an epoch.
+    const wire::VenueId venue{.history_high = 1, .history_low = 2, .generation = 3};
+    EXPECT_EQ(init_with([&](SenderConfig& c) {
+                  c.venue = venue;
+                  c.epoch = 9;
+              }),
+              Status::Ok);
+    EXPECT_EQ(init_with([&](SenderConfig& c) { c.venue = venue; }), Status::InvalidArgument)
+        << "no epoch";
+    EXPECT_EQ(init_with([&](SenderConfig& c) {
+                  c.venue = venue;
+                  c.venue.generation = 0;
+                  c.epoch = 9;
+              }),
+              Status::InvalidArgument)
+        << "no generation";
+    EXPECT_EQ(init_with([](SenderConfig& c) { c.venue.generation = 3; }),
+              Status::InvalidArgument)
+        << "a generation of no history";
+    EXPECT_EQ(init_with([](SenderConfig& c) { c.epoch = 9; }), Status::Ok)
+        << "a venue with no identity still has an epoch";
 }
 
 TEST(ReplicationConfig, ASenderThatAnswersWaitForNeedsTheShardsAndTheirSayso) {
@@ -1257,6 +1715,12 @@ TEST(ReplicationConfig, AReceiverRejectsWhatItCannotWorkWith) {
               Status::InvalidArgument);
     EXPECT_EQ(init_with([](ReceiverConfig& c) { c.timeout = c.heartbeat; }),
               Status::InvalidArgument);
+    // A store that owns nothing cannot keep anything.
+    journal::IdentityStore store;
+    EXPECT_EQ(init_with([&](ReceiverConfig& c) { c.identity = &store; }),
+              Status::InvalidArgument);
+    ASSERT_EQ(store.begin(dir.path().c_str(), journal::IdentityMode::Standby), Status::Ok);
+    EXPECT_EQ(init_with([&](ReceiverConfig& c) { c.identity = &store; }), Status::Ok);
 }
 
 TEST(ReplicationLink, AMessageIsCutOutOnlyWhenAllOfItIsThere) {
@@ -1291,12 +1755,31 @@ TEST(ReplicationLink, AMessageIsCutOutOnlyWhenAllOfItIsThere) {
     EXPECT_EQ(next_frame(bytes).state, Frame::State::Bad);
 }
 
+TEST(ReplicationLink, AHelloNamesAVenueAndAStartOfIt) {
+    // Link version 2. The first sixteen bytes are those of version 1.
+    EXPECT_EQ(kVersion, 2U);
+    EXPECT_EQ(sizeof(Preamble), 16U);
+    EXPECT_EQ(sizeof(Hello), 48U);
+    EXPECT_EQ(offsetof(Hello, magic), offsetof(Preamble, magic));
+    EXPECT_EQ(offsetof(Hello, version), offsetof(Preamble, version));
+    EXPECT_EQ(offsetof(Hello, venue), 16U);
+    EXPECT_EQ(offsetof(Hello, epoch), 40U);
+    EXPECT_EQ(kVerdictCount, 9U);
+    EXPECT_EQ(std::to_underlying(Verdict::WrongHistory), 5);
+    EXPECT_EQ(std::to_underlying(Verdict::Stale), 6);
+    EXPECT_EQ(std::to_underlying(Verdict::Twin), 7);
+}
+
 TEST(ReplicationLink, VerdictsHaveNames) {
     EXPECT_EQ(to_string(Verdict::Go), "Go");
     EXPECT_EQ(to_string(Verdict::BadVersion), "BadVersion");
     EXPECT_EQ(to_string(Verdict::Diverged), "Diverged");
     EXPECT_EQ(to_string(Verdict::Ahead), "Ahead");
     EXPECT_EQ(to_string(Verdict::UnknownShard), "UnknownShard");
+    EXPECT_EQ(to_string(Verdict::WrongHistory), "WrongHistory");
+    EXPECT_EQ(to_string(Verdict::Stale), "Stale");
+    EXPECT_EQ(to_string(Verdict::Twin), "Twin");
+    EXPECT_EQ(to_string(Verdict::Unmanaged), "Unmanaged");
     EXPECT_EQ(to_string(static_cast<Verdict>(77)), "Unknown");
 }
 

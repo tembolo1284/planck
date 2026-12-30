@@ -54,6 +54,14 @@ std::string_view to_string(Verdict verdict) noexcept {
             return "Ahead";
         case Verdict::UnknownShard:
             return "UnknownShard";
+        case Verdict::WrongHistory:
+            return "WrongHistory";
+        case Verdict::Stale:
+            return "Stale";
+        case Verdict::Twin:
+            return "Twin";
+        case Verdict::Unmanaged:
+            return "Unmanaged";
     }
     return "Unknown";
 }
@@ -73,7 +81,8 @@ Status Sender::init(const SenderConfig& config) noexcept {
     if (config.recorder == nullptr || config.shards.empty() ||
         config.shards.size() > core::kMaxShards ||
         config.shards.size() != config.recorder->streams() || config.heartbeat.raw() == 0 ||
-        config.timeout.raw() <= config.heartbeat.raw()) {
+        config.timeout.raw() <= config.heartbeat.raw() || !config.venue.well_formed() ||
+        (config.venue.managed() && (config.venue.generation == 0 || config.epoch == 0))) {
         return Status::InvalidArgument;
     }
     if (config.wait_for != WaitFor::Nothing) {
@@ -129,6 +138,8 @@ Status Sender::init(const SenderConfig& config) noexcept {
     heartbeat_ns_ = config.heartbeat.raw();
     timeout_ns_ = config.timeout.raw();
     clock_ = config.clock;
+    venue_ = config.venue;
+    epoch_ = config.epoch;
     shard_count_ = config.shards.size();
     return Status::Ok;
 }
@@ -320,8 +331,8 @@ std::size_t Sender::read() noexcept {
         if (frame.state == Frame::State::Partial) {
             break;
         }
-        // Nothing a standby sends is longer than an Ack.
-        if (frame.state == Frame::State::Bad || frame.head.length > sizeof(Ack)) {
+        // Nothing a standby sends is longer than its Hello.
+        if (frame.state == Frame::State::Bad || frame.head.length > sizeof(Hello)) {
             ++stats_.protocol_errors;
             drop();
             return work + 1;
@@ -339,16 +350,31 @@ std::size_t Sender::read() noexcept {
 
 void Sender::handle(const Frame& frame) noexcept {
     if (state_ == State::Greeting) {
-        Hello hello;
-        if (frame.head.type != Type::Hello || !unpack(frame, hello) || hello.magic != kMagic) {
+        // A standby of another version is told so, which takes no more
+        // of its Hello than every version has.
+        Preamble preamble;
+        if (frame.head.type != Type::Hello || !unpack(frame, preamble) ||
+            preamble.magic != kMagic) {
             ++stats_.protocol_errors;
             drop();
             return;
         }
-        if (hello.version != kVersion) {
+        if (preamble.version != kVersion) {
             leave(Verdict::BadVersion, 0);
             return;
         }
+        Hello hello;
+        if (!unpack(frame, hello)) {
+            ++stats_.protocol_errors;
+            drop();
+            return;
+        }
+        // Who this is, before anything else: the standby decides whether
+        // to follow on that alone, and keeps it before it keeps a record.
+        Hello mine;
+        mine.venue = venue_;
+        mine.epoch = epoch_;
+        queue(mine);
         Layout layout;
         layout.shards = static_cast<std::uint16_t>(shard_count_);
         layout.head.length = static_cast<std::uint32_t>(

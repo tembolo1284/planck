@@ -16,6 +16,7 @@
 #include "planck/journal/recorder.hpp"
 #include "planck/net/socket.hpp"
 #include "planck/replication/link.hpp"
+#include "planck/wire/types.hpp"
 
 namespace planck::replication {
 
@@ -46,6 +47,12 @@ struct SenderConfig {
     // may not hold. It waits again once the standby has caught up. Zero:
     // it never goes on alone.
     core::Nanos patience{0};
+    // Which venue this is and which start of it, as on every other
+    // surface (wire version 5): what a standby is told before anything
+    // else. All zero for a venue with no identity, whose epoch may be
+    // anything.
+    wire::VenueId venue{};
+    std::uint64_t epoch = 0;
     // Null: the system's monotonic clock, in nanoseconds. Tests set it.
     std::uint64_t (*clock)() noexcept = nullptr;
 };
@@ -183,6 +190,8 @@ private:
     std::uint64_t heartbeat_ns_ = 0;
     std::uint64_t timeout_ns_ = 0;
     std::uint64_t (*clock_)() noexcept = nullptr;
+    wire::VenueId venue_{};
+    std::uint64_t epoch_ = 0;
     WaitFor wait_for_ = WaitFor::Nothing;
     std::uint64_t patience_ns_ = 0;
     std::atomic<std::uint64_t> waiting_since_{0};

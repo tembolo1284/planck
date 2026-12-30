@@ -52,6 +52,25 @@ constexpr std::uint64_t kRecordBytes = sizeof(journal::Record);
     return true;
 }
 
+// What the standby says of a primary it will not follow.
+[[nodiscard]] Verdict refusal(wire::Verdict verdict) noexcept {
+    switch (verdict) {
+        case wire::Verdict::WrongHistory:
+            return Verdict::WrongHistory;
+        case wire::Verdict::Stale:
+            return Verdict::Stale;
+        case wire::Verdict::Twin:
+            return Verdict::Twin;
+        case wire::Verdict::Unmanaged:
+            return Verdict::Unmanaged;
+        case wire::Verdict::Same:
+        case wire::Verdict::First:
+        case wire::Verdict::Newer:
+            break;
+    }
+    return Verdict::Go;
+}
+
 }  // namespace
 
 Receiver::~Receiver() noexcept {
@@ -68,7 +87,8 @@ Status Receiver::init(const ReceiverConfig& config) noexcept {
     }
     if (config.directory.empty() || config.directory.size() >= directory_.size() ||
         config.primary.port == 0 || config.retry.raw() == 0 || config.heartbeat.raw() == 0 ||
-        config.timeout.raw() <= config.heartbeat.raw()) {
+        config.timeout.raw() <= config.heartbeat.raw() ||
+        (config.identity != nullptr && !config.identity->is_open())) {
         return Status::InvalidArgument;
     }
     std::memcpy(directory_.data(), config.directory.data(), config.directory.size());
@@ -78,6 +98,19 @@ Status Receiver::init(const ReceiverConfig& config) noexcept {
         return Status::NotFound;
     }
     primary_ = config.primary;
+    identity_ = config.identity;
+    follows_ = wire::Following{};
+    follows_.allow_unmanaged = config.allow_unmanaged;
+    if (identity_ != nullptr && identity_->identity().history.valid()) {
+        // What the copy followed before this process began. Nothing has
+        // been accepted yet, so it is a floor and not a start: the same
+        // start may come back, and so may a later one.
+        const journal::RunIdentity kept = identity_->identity();
+        follows_.venue = wire::VenueId{.history_high = kept.history.high,
+                                       .history_low = kept.history.low,
+                                       .generation = kept.generation};
+        follows_.epoch = kept.epoch;
+    }
     sync_interval_ns_ = config.sync_interval.raw();
     retry_ns_ = config.retry.raw();
     timeout_ns_ = config.timeout.raw();
@@ -108,7 +141,10 @@ std::size_t Receiver::poll() noexcept {
         case Link::Connecting: {
             const Status status = socket_.connect_status();
             if (ok(status)) {
-                if (say(Hello{})) {
+                Hello hello;
+                hello.venue = follows_.venue;
+                hello.epoch = follows_.epoch;
+                if (say(hello)) {
                     link_ = Link::Greeted;
                     heard_ns_ = time;
                 }
@@ -120,6 +156,7 @@ std::size_t Receiver::poll() noexcept {
             return work;
         }
         case Link::Greeted:
+        case Link::Met:
         case Link::Placed:
         case Link::Streaming:
             break;
@@ -240,7 +277,11 @@ void Receiver::handle(const Frame& frame) noexcept {
         }
         return;
     }
-    if (link_ == Link::Greeted && frame.head.type == Type::Layout) {
+    if (link_ == Link::Greeted && frame.head.type == Type::Hello) {
+        meet(frame);
+        return;
+    }
+    if (link_ == Link::Met && frame.head.type == Type::Layout) {
         if (adopt(frame) && !refused_) {
             link_ = Link::Placed;
         }
@@ -254,6 +295,56 @@ void Receiver::handle(const Frame& frame) noexcept {
         return;
     }
     failed(now());
+}
+
+void Receiver::meet(const Frame& frame) noexcept {
+    Preamble preamble;
+    if (!unpack(frame, preamble) || preamble.magic != kMagic) {
+        failed(now());
+        return;
+    }
+    if (preamble.version != kVersion) {
+        refuse(Verdict::BadVersion, 0);
+        return;
+    }
+    Hello hello;
+    // A venue with an identity names a start: a generation and an epoch.
+    if (!unpack(frame, hello) || !hello.venue.well_formed() ||
+        (hello.venue.managed() && (hello.venue.generation == 0 || hello.epoch == 0))) {
+        failed(now());
+        return;
+    }
+    const wire::Verdict verdict = follows_.judge(hello.venue, hello.epoch);
+    if (!wire::accepted(verdict)) {
+        refuse(refusal(verdict), 0);
+        return;
+    }
+    if (hello.venue.managed()) {
+        // On the disk before a record is taken, and so before one is
+        // acknowledged. The store has rules of its own, which agree with
+        // the judgement above wherever both speak, and one more: files
+        // here that no history owns are not given this one.
+        const Status kept =
+            (identity_ == nullptr)
+                ? Status::InvalidArgument
+                : identity_->keep(journal::RunIdentity{
+                      journal::HistoryId{hello.venue.history_high, hello.venue.history_low},
+                      hello.venue.generation, hello.epoch});
+        if (kept == Status::InvalidArgument) {
+            refuse(Verdict::WrongHistory, 0);
+        } else if (kept == Status::OutOfRange) {
+            refuse(Verdict::Stale, 0);
+        } else if (kept == Status::Duplicate) {
+            refuse(Verdict::Twin, 0);
+        } else if (!ok(kept)) {
+            failed(now());
+        }
+        if (!ok(kept)) {
+            return;
+        }
+    }
+    static_cast<void>(follows_.take(hello.venue, hello.epoch));
+    link_ = Link::Met;
 }
 
 Status Receiver::open(Shard& shard, const journal::FileHeader& header) noexcept {

@@ -10,13 +10,15 @@
 
 #include "planck/core/config.hpp"
 #include "planck/journal/format.hpp"
+#include "planck/wire/types.hpp"
 
 // What a primary and its standby say to one another (S-43).
 //
 // The standby connects, over TCP. Then:
 //
 //   standby                         primary
-//   Hello               ---->
+//   Hello: who it follows ---->
+//                       <----       Hello: who it is
 //                       <----       Layout: one journal file header a shard
 //   Position, a shard   ---->
 //                       <----       Verdict
@@ -27,10 +29,14 @@
 // Every message starts with a Head. Integers are little-endian and structs
 // have no padding. This is not the order entry protocol and shares no
 // version number with it: only a venue and its own standby speak it.
+//
+// Version 2 is wire version 5's (docs/wire_v5.md, S-49): each end says
+// which venue it is, or follows, and which start of it. Version 1 had a
+// sixteen-byte Hello from the standby and none from the primary.
 namespace planck::replication {
 
 inline constexpr std::uint32_t kMagic = 0x50524C50;  // "PLRP"
-inline constexpr std::uint16_t kVersion = 1;
+inline constexpr std::uint16_t kVersion = 2;
 
 enum class Type : std::uint8_t {
     Hello = 1,
@@ -49,11 +55,28 @@ struct Head {
     std::uint8_t reserved[3] = {};
 };
 
+// How a Hello begins in every version of this link: enough to know that
+// it is this protocol, and which version of it.
+struct Preamble {
+    Head head{};
+    std::uint32_t magic = 0;
+    std::uint16_t version = 0;
+    std::uint16_t reserved = 0;
+};
+
+// From the standby: the history its copy belongs to, the highest
+// generation of it that it has followed and the epoch of that start. All
+// zero from a copy that has followed no venue with an identity.
+//
+// From the primary: the venue it is, and the epoch of this start. The
+// venue is all zero if it was started without an identity.
 struct Hello {
     Head head{sizeof(Hello), Type::Hello, {}};
     std::uint32_t magic = kMagic;
     std::uint16_t version = kVersion;
     std::uint16_t reserved = 0;
+    wire::VenueId venue{};
+    std::uint64_t epoch = 0;
 };
 
 // Followed by `shards` journal file headers, one for each shard in the
@@ -89,8 +112,20 @@ enum class Verdict : std::uint8_t {
     Ahead = 3,
     // The standby's shards are not this primary's.
     UnknownShard = 4,
+    // The copy belongs to another history than the primary's, or one of
+    // the two has an identity and the other has none.
+    WrongHistory = 5,
+    // The primary is an earlier generation than one the copy has followed:
+    // a venue that was replaced.
+    Stale = 6,
+    // The primary is the generation the copy follows, under another epoch:
+    // two venues were started from one copy of the files.
+    Twin = 7,
+    // Never sent. What a standby concludes of a primary with no identity
+    // when it was not told to allow one.
+    Unmanaged = 8,
 };
-inline constexpr std::size_t kVerdictCount = 5;
+inline constexpr std::size_t kVerdictCount = 9;
 
 struct VerdictMessage {
     Head head{sizeof(VerdictMessage), Type::Verdict, {}};
@@ -126,7 +161,9 @@ struct Heartbeat {
 };
 
 static_assert(sizeof(Head) == 8);
-static_assert(sizeof(Hello) == 16);
+static_assert(sizeof(Preamble) == 16);
+static_assert(sizeof(Hello) == 48);
+static_assert(offsetof(Hello, venue) == sizeof(Preamble));
 static_assert(sizeof(Layout) == 16);
 static_assert(sizeof(Position) == 24);
 static_assert(sizeof(VerdictMessage) == 16);

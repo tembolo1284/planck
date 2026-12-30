@@ -10,8 +10,10 @@
 #include "planck/core/status.hpp"
 #include "planck/core/types.hpp"
 #include "planck/journal/format.hpp"
+#include "planck/journal/identity.hpp"
 #include "planck/net/socket.hpp"
 #include "planck/replication/link.hpp"
+#include "planck/wire/following.hpp"
 
 namespace planck::replication {
 
@@ -28,6 +30,15 @@ struct ReceiverConfig {
     core::Nanos retry{250'000'000};
     core::Nanos timeout{5'000'000'000};
     core::Nanos heartbeat{500'000'000};
+    // The identity this copy keeps (S-49): a store begun in Standby mode
+    // on `directory`, which must outlive this. What it holds is what the
+    // copy has followed so far, and a primary's identity is written there
+    // before anything it sends is acknowledged. Null: this copy keeps no
+    // identity, and can follow only a venue that has none.
+    journal::IdentityStore* identity = nullptr;
+    // Follow a venue that was started without an identity (rule 7 of
+    // docs/wire_v5.md). Tests and a closed lab set it.
+    bool allow_unmanaged = false;
     // Null: the system's monotonic clock, in nanoseconds. Tests set it.
     std::uint64_t (*clock)() noexcept = nullptr;
 };
@@ -56,6 +67,15 @@ struct ReceiverStats {
 // here turn out to be some other venue's, it stops for good and says why:
 // see refused(). Deciding which copy to keep is a person's job.
 //
+// It is a consumer like any other (docs/wire_v5.md), and judges the
+// primary by wire::Following before it takes anything from it: another
+// history, an earlier generation than it has followed, and that
+// generation under another epoch are each refused for good. A later
+// generation of its history is followed, and is what it holds from then
+// on. Whatever it follows is in its venue.identity before it says that a
+// single record has arrived, so a venue started on this copy is the next
+// generation of the history copied.
+//
 // One thread. No memory is taken after init().
 class Receiver {
 public:
@@ -81,6 +101,10 @@ public:
     [[nodiscard]] bool refused() const noexcept { return refused_; }
     [[nodiscard]] Verdict why() const noexcept { return verdict_; }
     [[nodiscard]] std::uint16_t refused_shard() const noexcept { return refused_shard_; }
+    // Which venue this copy follows, and which start of it: what its
+    // identity held when it began, and since then the primary last
+    // accepted.
+    [[nodiscard]] const wire::Following& follows() const noexcept { return follows_; }
 
     // Shards known, which is none until the primary has first been heard
     // from, and for each its id, the records written and those on disk.
@@ -97,7 +121,9 @@ public:
     [[nodiscard]] const ReceiverStats& stats() const noexcept { return stats_; }
 
 private:
-    enum class Link : std::uint8_t { Down, Connecting, Greeted, Placed, Streaming };
+    // Greeted: it has said who it follows. Met: the primary has said who
+    // it is, and is one to follow.
+    enum class Link : std::uint8_t { Down, Connecting, Greeted, Met, Placed, Streaming };
 
     // No count of records is this large: what has been acknowledged
     // before anything has.
@@ -122,6 +148,9 @@ private:
     void refuse(Verdict verdict, std::uint16_t shard) noexcept;
     std::size_t read(std::uint64_t time) noexcept;
     void handle(const Frame& frame) noexcept;
+    // Judge the primary by what it says it is, and keep its identity if
+    // it is one to follow.
+    void meet(const Frame& frame) noexcept;
     // Open or begin the files the primary describes, and say where each
     // stands. False if they cannot be this primary's.
     [[nodiscard]] bool adopt(const Frame& frame) noexcept;
@@ -139,6 +168,8 @@ private:
     net::Endpoint primary_{};
     net::Socket socket_{};
     Link link_ = Link::Down;
+    journal::IdentityStore* identity_ = nullptr;
+    wire::Following follows_{};
     bool refused_ = false;
     Verdict verdict_ = Verdict::Go;
     std::uint16_t refused_shard_ = 0;

@@ -32,6 +32,9 @@ CLIENT = "apps/planck_client.cpp"
 MDTAP = "apps/planck_mdtap.cpp"
 SUPPORT = "apps/support.cpp"
 IDENTITY = "src/journal/identity.cpp"
+LINK_SENDER = "src/replication/sender.cpp"
+LINK_RECEIVER = "src/replication/receiver.cpp"
+LINK_TESTS = "Replication"
 IDENTITY_TESTS = "^venue_identity$"
 CLOSE_TESTS = "Shard|Flows|Seeds|Journal|apps_smoke"
 
@@ -1191,12 +1194,13 @@ BUGS = [
      "replace": "        return;"},
     {"label": "standby: a standby speaking another version is let follow",
      "file": "src/replication/sender.cpp", "tests": "Replication",
-     "find": "        if (hello.version != kVersion) {",
-     "replace": "        if (hello.version == 0) {"},
+     "find": "        if (preamble.version != kVersion) {\n            leave(",
+     "replace": "        if (preamble.version == 0) {\n            leave("},
     {"label": "standby: a greeting from some other protocol is taken",
      "file": "src/replication/sender.cpp", "tests": "Replication",
-     "find": "!unpack(frame, hello) || hello.magic != kMagic) {",
-     "replace": "!unpack(frame, hello)) {"},
+     "find": "!unpack(frame, preamble) ||\n            preamble.magic != kMagic) {\n"
+             "            ++stats_",
+     "replace": "!unpack(frame, preamble)) {\n            ++stats_"},
     {"label": "standby: a damaged record is written to the standby's journal",
      "file": "src/replication/receiver.cpp", "tests": "Replication",
      "find": "if (!journal::decode(record, entry) || record.sequence != data.first_sequence + i) {\n            failed(now());\n            return;\n        }\n        checksum",
@@ -1706,4 +1710,94 @@ BUGS = [
      "file": IDENTITY, "tests": IDENTITY_TESTS,
      "find": "    identity_ = primary;\n",
      "replace": ""},
+
+    # ---- wire v5, V3: replication link version 2 ----
+    {"label": "v5 link: the primary does not say who it is", "file": LINK_SENDER,
+     "tests": LINK_TESTS,
+     "find": "        queue(mine);\n",
+     "replace": ""},
+    {"label": "v5 link: the primary says it is a venue with no identity", "file": LINK_SENDER,
+     "tests": LINK_TESTS,
+     "find": "        mine.venue = venue_;\n",
+     "replace": ""},
+    {"label": "v5 link: the primary names its venue and no start of it", "file": LINK_SENDER,
+     "tests": LINK_TESTS,
+     "find": "        mine.epoch = epoch_;\n",
+     "replace": ""},
+    {"label": "v5 link: a sender is given a venue with no epoch and takes it",
+     "file": LINK_SENDER, "tests": LINK_TESTS,
+     "find": " || !config.venue.well_formed() ||\n        (config.venue.managed() && "
+             "(config.venue.generation == 0 || config.epoch == 0))) {",
+     "replace": " || !config.venue.well_formed()) {"},
+    {"label": "v5 link: a Hello of this version is too long for the primary",
+     "file": LINK_SENDER, "tests": LINK_TESTS,
+     "find": "frame.head.length > sizeof(Hello)) {",
+     "replace": "frame.head.length > sizeof(Ack)) {"},
+    {"label": "v5 link: a Hello cut short is read as a whole one", "file": LINK_SENDER,
+     "tests": LINK_TESTS,
+     "find": "        Hello hello;\n        if (!unpack(frame, hello)) {\n"
+             "            ++stats_.protocol_errors;\n            drop();\n            return;\n"
+             "        }\n",
+     "replace": ""},
+    {"label": "v5 link: the standby does not say which history its copy is of",
+     "file": LINK_RECEIVER, "tests": LINK_TESTS,
+     "find": "                hello.venue = follows_.venue;\n",
+     "replace": ""},
+    {"label": "v5 link: the standby does not say which start its copy follows",
+     "file": LINK_RECEIVER, "tests": LINK_TESTS,
+     "find": "                hello.epoch = follows_.epoch;\n",
+     "replace": ""},
+    {"label": "v5 link: what the copy followed before is forgotten when the standby starts",
+     "file": LINK_RECEIVER, "tests": LINK_TESTS,
+     "find": "    if (identity_ != nullptr && identity_->identity().history.valid()) {",
+     "replace": "    if (identity_ == nullptr && identity_->identity().history.valid()) {"},
+    {"label": "v5 link: a copy with an identity follows a venue that has none",
+     "file": LINK_RECEIVER, "tests": LINK_TESTS,
+     "find": "    if (!wire::accepted(verdict)) {\n        refuse(refusal(verdict), 0);",
+     "replace": "    if (verdict == wire::Verdict::Unmanaged) {\n"
+                "        refuse(refusal(verdict), 0);"},
+    {"label": "v5 link: a venue with no identity is followed without leave",
+     "file": LINK_RECEIVER, "tests": LINK_TESTS,
+     "find": "    follows_.allow_unmanaged = config.allow_unmanaged;",
+     "replace": "    follows_.allow_unmanaged = true;"},
+    {"label": "v5 link: a twin is refused as another history", "file": LINK_RECEIVER,
+     "tests": LINK_TESTS,
+     "find": "        case wire::Verdict::Twin:\n            return Verdict::Twin;",
+     "replace": "        case wire::Verdict::Twin:\n            return Verdict::WrongHistory;"},
+    {"label": "v5 link: the primary's identity is not kept", "file": LINK_RECEIVER,
+     "tests": LINK_TESTS,
+     "find": "    if (hello.venue.managed()) {\n        // On the disk",
+     "replace": "    if (hello.venue.managed() && identity_ == nullptr) {\n        // On the disk"},
+    {"label": "v5 link: a standby that keeps no identity follows a venue that has one",
+     "file": LINK_RECEIVER, "tests": LINK_TESTS,
+     "find": "                ? Status::InvalidArgument\n",
+     "replace": "                ? Status::Ok\n"},
+    {"label": "v5 link: a copy that no history owns is tried again for ever",
+     "file": LINK_RECEIVER, "tests": LINK_TESTS,
+     "find": "        if (kept == Status::InvalidArgument) {\n"
+             "            refuse(Verdict::WrongHistory, 0);",
+     "replace": "        if (kept == Status::InvalidArgument) {\n            failed(now());"},
+    {"label": "v5 link: the start accepted is not the one followed from then on",
+     "file": LINK_RECEIVER, "tests": LINK_TESTS,
+     "find": "    static_cast<void>(follows_.take(hello.venue, hello.epoch));\n",
+     "replace": ""},
+    {"label": "v5 link: a primary of another link version is tried again for ever",
+     "file": LINK_RECEIVER, "tests": LINK_TESTS,
+     "find": "        refuse(Verdict::BadVersion, 0);\n        return;\n    }\n    Hello hello;",
+     "replace": "        failed(now());\n        return;\n    }\n    Hello hello;"},
+    {"label": "v5 link: a primary that names no start is taken for another history",
+     "file": LINK_RECEIVER, "tests": LINK_TESTS,
+     "find": "    if (!unpack(frame, hello) || !hello.venue.well_formed() ||\n"
+             "        (hello.venue.managed() && (hello.venue.generation == 0 || "
+             "hello.epoch == 0))) {",
+     "replace": "    if (!unpack(frame, hello) || !hello.venue.well_formed()) {"},
+    {"label": "v5 link: a layout is taken before the primary has said who it is",
+     "file": LINK_RECEIVER, "tests": LINK_TESTS,
+     "find": "    if (link_ == Link::Met && frame.head.type == Type::Layout) {",
+     "replace": "    if ((link_ == Link::Met || link_ == Link::Greeted) &&\n"
+                "        frame.head.type == Type::Layout) {"},
+    {"label": "v5 link: a receiver is given a store that owns nothing and takes it",
+     "file": LINK_RECEIVER, "tests": LINK_TESTS,
+     "find": " ||\n        (config.identity != nullptr && !config.identity->is_open())) {",
+     "replace": ") {"},
 ]

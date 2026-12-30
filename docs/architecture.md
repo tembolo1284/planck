@@ -566,13 +566,23 @@ shard --ring--> recorder --> shard-NN.journal
   end of its journal in a crash and the standby is now the better copy.
   If the record differs, `Diverged`. Either way the standby stops, says
   so, and changes nothing. Which copy to keep is for a person to decide.
+- **A standby follows one venue** (S-50). Each end begins by saying who
+  it is: the standby which history its copy is of and which start it last
+  followed, the primary which venue it is and which start. The standby
+  judges the primary by `wire::Following`, as a client and a subscriber
+  do, and writes what it accepts into its own `venue.identity`
+  (`journal::IdentityStore::keep()`, S-49) before it takes the layout, so
+  before any record. Another history, an earlier generation and a twin
+  are refused for good. This is in `Receiver` and `Sender`. The two
+  programs do not use it yet: `planckd` still refuses `--replicate` for a
+  venue with an identity.
 - **Promotion is a restart.** Stop `planck-standby`, start `planckd` with
   the primary's options on the standby's directory. It replays, as any
   restart does: the same books, the same feed from message 1, and each
   client's reports held again (S-41).
-- The link has its own small protocol, in `replication/link.hpp`. It is
-  not the order entry protocol, shares no version number with it, and no
-  client ever speaks it.
+- The link has its own small protocol, in `replication/link.hpp`, now at
+  version 2. It is not the order entry protocol, shares no version number
+  with it, and no client ever speaks it.
 
 **Answers that wait for the standby (S-44).** With
 `planckd --wait-for-standby` the commit boundary has a second mark.
