@@ -2,6 +2,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <thread>
@@ -127,6 +128,83 @@ TEST(JournalThreads, EveryCommandReachesTheFileInOrder) {
     }
     EXPECT_EQ(status, Status::Closed);
     EXPECT_EQ(read, commands);
+}
+
+// run() is told to stop while its last command still has a journal entry
+// staged: the ring is full and the recorder has not got to it yet. The
+// entry must still arrive (F-48). Before the fix run() returned at once
+// and the journal was one command short of what the shard had handled.
+TEST(JournalThreads, AShardToldToStopWithAFullRingStillJournalsItsLastCommand) {
+    engine::ShardConfig config = test::small_shard(4096, 1U << 12);
+    config.journal_ring_capacity = 16;
+    config.command_ring_capacity = 16;
+    auto shard = std::make_unique<engine::Shard>();
+
+    std::atomic<bool> stop_shard{false};
+    std::atomic<bool> gone{false};
+    std::atomic<int> stage{0};
+    std::thread shard_thread([&] {
+        if (shard->init(config) != Status::Ok) {
+            stage.store(-1);
+            return;
+        }
+        stage.store(1);
+        shard->run(stop_shard);
+        gone.store(true);
+    });
+    while (stage.load() == 0) {
+        std::this_thread::yield();
+    }
+    const bool started = (stage.load() == 1);
+
+    std::uint64_t journaled = 0;
+    std::uint64_t last_sequence = 0;
+    bool stuck = false;
+    if (started) {
+        // Reports and market data are taken. The journal is not, so the
+        // shard fills its ring, stages one more entry and stops taking
+        // commands.
+        const auto drain = [&] {
+            shard->reports().drain(1U << 16, [](const engine::Report&) noexcept {});
+            shard->market().drain(1U << 16, [](const engine::MarketEvent&) noexcept {});
+        };
+        std::uint64_t id = 1;
+        for (int round = 0; round < 2'000'000 && !stuck; ++round) {
+            const engine::Command command = test::new_order(1, 3, core::Side::Buy, 950, 1, id);
+            if (shard->commands().try_push(command)) {
+                ++id;
+            }
+            drain();
+            std::this_thread::yield();
+            stuck = shard->stalled_since() != 0 &&
+                    shard->stalled_on() == engine::Shard::Output::Journal;
+        }
+
+        // Told to stop while stuck. Only then does the recorder turn up.
+        stop_shard.store(true);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        const auto take = [&] {
+            shard->journal().drain(64, [&](const engine::JournalEntry& entry) noexcept {
+                ++journaled;
+                last_sequence = entry.sequence;
+            });
+            drain();
+        };
+        for (int round = 0; round < 20'000'000 && !gone.load(); ++round) {
+            take();
+            std::this_thread::yield();
+        }
+        shard_thread.join();
+        take();
+    } else {
+        shard_thread.join();
+    }
+    ASSERT_TRUE(started) << "the shard failed to start";
+    ASSERT_TRUE(stuck) << "the shard never had to wait for the journal";
+
+    EXPECT_GT(journaled, 16U);
+    EXPECT_EQ(journaled, shard->sequence()) << "a command the shard handled is not in the journal";
+    EXPECT_EQ(last_sequence, shard->sequence());
 }
 
 }  // namespace

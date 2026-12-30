@@ -256,6 +256,36 @@ void Shard::run(const std::atomic<bool>& stop) noexcept {
             idle();
         }
     }
+    // The last command may have been handled with a ring full. Leaving
+    // now would lose what it had staged (F-48).
+    static_cast<void>(wind_down(kDefaultWindDown));
+}
+
+bool Shard::wind_down(core::Nanos patience) noexcept {
+    PLANCK_EXPECT(initialised());
+    if (gave_up_) [[unlikely]] {
+        return false;
+    }
+    if (try_finish()) [[likely]] {
+        return true;
+    }
+    ++stats_.stalls;
+    note_stall(waiting_on());
+    const std::uint64_t now = sys::monotonic_now().raw();
+    const std::uint64_t never = ~std::uint64_t{0};
+    const std::uint64_t deadline = (patience.raw() > never - now) ? never : now + patience.raw();
+    // Bounded twice: by the clock, and by a count in case the clock is
+    // wrong. A clock read on every pass is nothing to a thread that is
+    // leaving.
+    bool finished = false;
+    for (std::uint64_t spins = 0; spins < kMaxStallSpins; ++spins) {
+        finished = try_finish();
+        if (finished || told_to_give_up() || sys::monotonic_now().raw() >= deadline) {
+            break;
+        }
+        idle();
+    }
+    return finished;
 }
 
 bool Shard::try_replay(const Command& command, std::uint64_t timestamp_ns) noexcept {

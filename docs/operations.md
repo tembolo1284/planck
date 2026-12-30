@@ -41,7 +41,19 @@ planckd [options]
 | `--lock-memory` | off | Keep every page in RAM |
 | `--stats SECONDS` | 0 | Print counters this often |
 
-Stop it with Ctrl-C or SIGTERM.
+Stop it with Ctrl-C or SIGTERM. Each shard finishes the command it was on
+before it leaves, waiting up to `--stall-limit` (10 seconds if that is 0)
+for the gateway, the publisher and the recorder to take what that command
+produced. If one of them never does, the venue says so on stderr and exits
+with status 1:
+
+```text
+planckd: shard 0 stopped with command 81234 unfinished: its journal records never reached the journal recorder
+```
+
+That command may have been reported to its client and is not in the
+journal, or the other way round. Treat it as you would a venue that stopped
+because something was stuck.
 
 ### What it prints
 

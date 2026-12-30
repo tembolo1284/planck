@@ -1126,5 +1126,104 @@ TEST_F(ShardTest, AShardToldToGiveUpWhileNotStuckCarriesOn) {
     EXPECT_FALSE(shard_->gave_up());
 }
 
+// ---- a shard that is told to stop (F-48) ----
+
+// What planckd's thread does with a shard once it is told to stop: poll
+// until a pass handles nothing. A pass handles nothing when a ring is
+// full, so the last command can be left with output staged.
+void drain_as_planckd_does(Shard& shard) {
+    for (int pass = 0; pass < 100'000 && shard.poll() != 0; ++pass) {
+    }
+}
+
+TEST_F(ShardTest, AShardThatStopsFinishesItsLastCommandFirst) {
+    ShardConfig config = small_shard();
+    config.journal_ring_capacity = 16;
+    config.command_ring_capacity = 16;
+    start(config);
+    static_cast<void>(fill_until_stuck(*shard_, next_client_id_, [this] { collect(); }));
+    drain_as_planckd_does(*shard_);
+    collect();
+    ASSERT_EQ(shard_->stalled_on(), Shard::Output::Journal);
+    const std::uint64_t handled = shard_->sequence();
+    const std::size_t queued = shard_->commands().size_approx();
+    ASSERT_GT(queued, 0U);
+
+    // The recorder outlives the shard, and gets to its ring late.
+    std::vector<JournalEntry> entries;
+    std::atomic<bool> stop{false};
+    std::thread recorder([this, &entries, &stop] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        while (!stop.load()) {
+            shard_->journal().drain(64, [&entries](const JournalEntry& e) noexcept {
+                entries.push_back(e);
+            });
+            std::this_thread::yield();
+        }
+        shard_->journal().drain(64, [&entries](const JournalEntry& e) noexcept {
+            entries.push_back(e);
+        });
+    });
+    const bool finished = shard_->wind_down(core::Nanos{30'000'000'000});
+    stop.store(true);
+    recorder.join();
+
+    EXPECT_TRUE(finished);
+    EXPECT_EQ(shard_->stalled_since(), 0U);
+    ASSERT_EQ(entries.size(), handled) << "a command the shard handled is not in the journal";
+    EXPECT_EQ(entries.back().sequence, handled);
+    // It finishes what it began and begins nothing.
+    EXPECT_EQ(shard_->sequence(), handled);
+    EXPECT_EQ(shard_->commands().size_approx(), queued);
+}
+
+TEST_F(ShardTest, AShardThatStopsDoesNotWaitForEver) {
+    ShardConfig config = small_shard();
+    config.journal_ring_capacity = 16;
+    config.command_ring_capacity = 16;
+    start(config);
+    static_cast<void>(fill_until_stuck(*shard_, next_client_id_, [this] { collect(); }));
+    drain_as_planckd_does(*shard_);
+    const std::uint64_t handled = shard_->sequence();
+
+    // Nobody takes the journal. The wait runs out, and says what is left.
+    const std::uint64_t before = sys::monotonic_now().raw();
+    EXPECT_FALSE(shard_->wind_down(core::Nanos{2'000'000}));
+    EXPECT_GE(sys::monotonic_now().raw() - before, 2'000'000U);
+    EXPECT_EQ(shard_->stalled_on(), Shard::Output::Journal);
+    EXPECT_FALSE(shard_->gave_up());
+    EXPECT_EQ(drain_journal(*shard_).size(), handled - 1);
+
+    // Running out of time drops nothing: with room, it still finishes.
+    EXPECT_TRUE(shard_->wind_down(core::Nanos{0}));
+    const std::vector<JournalEntry> last = drain_journal(*shard_);
+    ASSERT_EQ(last.size(), 1U);
+    EXPECT_EQ(last[0].sequence, handled);
+}
+
+TEST_F(ShardTest, AShardToldToGiveUpDoesNotWaitToStop) {
+    ShardConfig config = small_shard();
+    config.journal_ring_capacity = 16;
+    config.command_ring_capacity = 16;
+    start(config);
+    static_cast<void>(fill_until_stuck(*shard_, next_client_id_, [this] { collect(); }));
+    drain_as_planckd_does(*shard_);
+
+    shard_->abandon();
+    const std::uint64_t before = sys::monotonic_now().raw();
+    EXPECT_FALSE(shard_->wind_down(core::Nanos{60'000'000'000}));
+    EXPECT_LT(sys::monotonic_now().raw() - before, 5'000'000'000U);
+    EXPECT_TRUE(shard_->gave_up());
+    // And it stays given up.
+    static_cast<void>(drain_journal(*shard_));
+    EXPECT_FALSE(shard_->wind_down(core::Nanos{0}));
+}
+
+TEST_F(ShardTest, AShardWithNothingStagedStopsAtOnce) {
+    submit(new_order(1, 3, Side::Buy, 950, 1, 1));
+    EXPECT_TRUE(shard_->wind_down(core::Nanos{0}));
+    EXPECT_EQ(shard_->stalled_since(), 0U);
+}
+
 }  // namespace
 }  // namespace planck::engine

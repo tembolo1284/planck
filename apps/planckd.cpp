@@ -205,6 +205,9 @@ struct ShardRuntime {
     // reaches Running, read and then let go by the gateway's.
     engine::ReplayedReports told;
     std::thread thread;
+    // The shard left with its last command unfinished (F-48). Written by
+    // the shard's thread as it leaves, read by main once it has joined it.
+    bool unfinished = false;
     Counter commands, accepted, rejected, trades, cancels, cancel_rejects, stalls, resting,
         disconnect_cancels;
 
@@ -478,6 +481,11 @@ void drive(Runtime& runtime, const std::atomic<bool>& stop, Idle idle, Poll poll
     runtime.publish_stats();
 }
 
+// How long a stopping shard waits for room to finish its last command when
+// --stall-limit is 0, which otherwise sets it. A venue told to stop has to
+// stop, even one whose operator said a stuck shard never stops it.
+constexpr std::uint32_t kWindDownMs = 10'000;
+
 void fail(Lifecycle& life, Status status) noexcept {
     life.error = status;
     life.state.store(State::Failed);
@@ -541,6 +549,17 @@ void shard_main(Venue& venue, const Options& options, std::size_t index,
     runtime.recovery.state.store(State::Running);
     drive(runtime, venue.stop_shards, options.idle,
           [&runtime]() noexcept { return runtime.shard.poll(); });
+    // drive() stops at the first pass that handles nothing, and a pass
+    // handles nothing when a ring is full. The last command may then still
+    // have reports, market data or its journal entry staged. The gateway,
+    // the publisher and the recorder all outlive the shards, so wait for
+    // them to make room (F-48). Commands still queued are left: they were
+    // never given a sequence and nobody was told anything about them.
+    const std::uint32_t patience_ms =
+        (options.stall_limit_ms != 0) ? options.stall_limit_ms : kWindDownMs;
+    runtime.unfinished =
+        !runtime.shard.wind_down(core::Nanos{std::uint64_t{patience_ms} * 1'000'000});
+    runtime.publish_stats();
 }
 
 void gateway_main(Venue& venue, const Options& options) noexcept {
@@ -1673,6 +1692,19 @@ int run(Options options) noexcept {
 
     std::printf("stopping\n");
     shut_down(*venue, options.shards);
+    // Every thread has gone, so each shard's last word is safe to read.
+    for (std::uint32_t i = 0; i < options.shards; ++i) {
+        const ShardRuntime& shard = venue->shards[i];
+        if (!shard.unfinished) {
+            continue;
+        }
+        const Handover stuck = handover(shard.shard.stalled_on());
+        std::fprintf(stderr, "planckd: shard %u stopped with command %llu unfinished: %s never "
+                             "reached %s\n",
+                     i, static_cast<unsigned long long>(shard.shard.sequence()), stuck.what,
+                     stuck.taker);
+        stopped_by_failure = true;
+    }
     print_stats(*venue, options.shards);
     if (!stopped_by_failure && !options.book_export.empty() &&
         !export_book(*venue, options)) {

@@ -225,7 +225,13 @@ what travels on the rings.
   in one go. Only a close can be like that. `poll()` calls it before taking
   each command.
 - **`run()`** calls `poll()` until told to stop, spinning or yielding when
-  idle.
+  idle, and then calls `wind_down()`.
+- **`wind_down()`** is the last thing the shard's thread does. The last
+  command may have been handled with a ring full, and what it staged, its
+  journal entry included, has to go out before the thread leaves. It
+  takes no new command, waits for room for a bounded time, and says
+  whether it finished. A program that drives the shard with `poll()`
+  calls it itself (F-48).
 - **`try_replay()`** carries out one journaled command with its original
   timestamp. It publishes market data as usual, reports to nobody, and does
   not journal again. It marks the command durable and replicated before
@@ -625,6 +631,16 @@ Order matters, and `apps/planckd.cpp` is the reference.
 **Stop** (SIGINT or SIGTERM): shards first, then the gateway and publisher,
 then the recorder, which writes and syncs whatever is left. Orders in flight
 when the shards stop get no answer (W-61).
+
+A shard does not leave with a command half told. It polls until a pass
+handles nothing, and then winds down: if the last command still has
+reports, market data or its journal entry staged because a ring was full,
+it waits for the gateway, the publisher and the recorder, which all outlive
+it, to make room. The wait is `--stall-limit`, or 10 seconds when that is 0.
+If it runs out, `planckd` says which shard, which command and what never
+went, and exits with status 1 (F-48). Commands still queued behind that one
+are not taken: they were never given a sequence, and nobody was told
+anything about them.
 
 ## Limits
 

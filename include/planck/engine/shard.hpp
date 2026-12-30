@@ -111,6 +111,9 @@ public:
     static constexpr std::size_t kStageCapacity = 128;
     static constexpr std::size_t kDefaultPollBatch = 64;
     static constexpr std::uint32_t kMaxRingCapacity = 1U << 24;
+    // How long run() waits, once told to stop, for room to finish its last
+    // command. See wind_down().
+    static constexpr core::Nanos kDefaultWindDown{5'000'000'000};
 
     Shard() noexcept = default;
     Shard(const Shard&) = delete;
@@ -136,8 +139,22 @@ public:
     // the next time it is called. No other command is taken in between.
     std::size_t poll(std::size_t max_commands = kDefaultPollBatch) noexcept;
 
-    // Call poll() until stop becomes true. Idles as the config says.
+    // Call poll() until stop becomes true, then wind_down() for at most
+    // kDefaultWindDown. Idles as the config says.
     void run(const std::atomic<bool>& stop) noexcept;
+
+    // The thread that runs the shard is about to leave. Finish the last
+    // command first: what it produced may still be staged because a ring
+    // was full, its journal entry included, and a close may be part way
+    // through. Takes no new command. Waits for room, idling as the config
+    // says, for at most `patience`.
+    //
+    // True if nothing is left to do. False if the wait ran out or the
+    // shard was told to give up: stalled_on() then says what never went.
+    // Nothing is dropped by the wait running out, so a later call may
+    // still finish. Only the shard's own thread may call this, and whoever
+    // drives the shard with poll() calls it last (F-48).
+    [[nodiscard]] bool wind_down(core::Nanos patience) noexcept;
 
     // Carry out one command read back from a journal, stamped with the time
     // it was given the first time. For rebuilding state after a restart,

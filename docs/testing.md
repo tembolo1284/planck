@@ -1,6 +1,6 @@
 # Testing
 
-509 tests. This page says how to run them, what each group proves, and what
+530 tests. This page says how to run them, what each group proves, and what
 is expected of new code.
 
 ## Running
@@ -66,7 +66,7 @@ set it only when the wire format is meant to change.
 | `ladder_bitmap_test.cpp` | Finding the next occupied price level |
 | `order_book_test.cpp` | Every matching rule: priority, partial fills, IOC, FOK, market orders, bands, capacity, cancels |
 | `wire_test.cpp` | Every message: size, round trip, truncation, bad type, reserved bytes, plus golden bytes that pin the format |
-| `shard_test.cpp` | A shard driven by hand: reports, market events, stalls, journaling, replay, sessions closing |
+| `shard_test.cpp` | A shard driven by hand: reports, market events, stalls, journaling, replay, sessions closing, and finishing the last command when told to stop |
 | `net_test.cpp` | Address parsing, TCP and UDP sockets, the poller |
 | `perf_test.cpp` | Histogram buckets and percentiles |
 | `journal_test.cpp` | File format, reader, writer, torn tails, damage in the middle |
@@ -100,7 +100,7 @@ for ever on a single thread, which no shorter run had hit.
 | `gateway_test.cpp` | Login and who is let in, sessions that outlive connections, cancel on disconnect, heartbeats and silence, numbered reports and their recovery, orders sent twice, routing, rejects, protocol violations, connection limits, all over real TCP |
 | `feed_test.cpp` | Sequencing, batching, heartbeats, gaps, retransmission, giving up, and a book rebuilt across a real socket |
 | `full_stack_test.cpp` | Shard, gateway and publisher threads together, with clients on TCP and a subscriber on UDP |
-| `journal_thread_test.cpp` | Shard on one thread and recorder on another: every command reaches the file, in order |
+| `journal_thread_test.cpp` | Shard on one thread and recorder on another: every command reaches the file, in order. A shard told to stop while its journal ring is full still journals its last command |
 
 ### e2e (`tests/e2e/`)
 
