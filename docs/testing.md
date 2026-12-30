@@ -1,6 +1,6 @@
 # Testing
 
-541 tests. This page says how to run them, what each group proves, and what
+545 tests. This page says how to run them, what each group proves, and what
 is expected of new code.
 
 ## Running
@@ -37,7 +37,7 @@ Each test has a label. `-L` selects by it.
 
 | Label | Count | What it is | Programs |
 |-------|------:|------------|----------|
-| `unit` | 297 | One module at a time, deterministic, fast | `planck_unit_tests`, `planck_apps_tests`, `planck_bench_tests` |
+| `unit` | 301 | One module at a time, deterministic, fast | `planck_unit_tests`, `planck_apps_tests`, `planck_bench_tests` |
 | `property` | 33 | Random runs against an independent model | `planck_property_tests` |
 | `integration` | 177 | More than one thread, or real sockets on loopback | `planck_integration_tests` |
 | `capi` | 21 | The C library, from C++, C and Python | `planck_capi_tests`, `planck_capi_smoke`, two scripts |
@@ -45,7 +45,7 @@ Each test has a label. `-L` selects by it.
 | `tools` | 3 | The scripts and the house rules | `scripts_smoke.sh`, `check_style.py`, `test_tools.py` |
 | `rust` | 1 | The Rust codec in `rust/planck-wire`, run through `cargo test` | `cargo`. Left out where there is none. |
 
-Sanitizer builds run 540, because the Python test of the C library is
+Sanitizer builds run 544, because the Python test of the C library is
 skipped there. So does a machine without Python's `cffi`. A machine
 without `cargo` runs one fewer again.
 
@@ -54,6 +54,11 @@ file under `tests/fixtures/wire/v5/`, and the Rust tests read the same
 files. That is what keeps the two codecs the same. The files are part of
 the repository. `PLANCK_WRITE_FIXTURES=1` rewrites them from the C++ side:
 set it only when the wire format is meant to change.
+
+`Following.*` does the same for the rules about which venue to believe.
+`tests/fixtures/wire/following_cases.txt` holds one case to a line, and
+the C++ test and `rust/planck-wire/tests/following.rs` both read it. A
+new case goes in that file, not in either test.
 
 ### unit (`tests/unit/`)
 
@@ -66,6 +71,7 @@ set it only when the wire format is meant to change.
 | `ladder_bitmap_test.cpp` | Finding the next occupied price level |
 | `order_book_test.cpp` | Every matching rule: priority, partial fills, IOC, FOK, market orders, bands, capacity, cancels |
 | `wire_test.cpp` | Every message: size, round trip, truncation, bad type, reserved bytes, plus golden bytes that pin the format |
+| `following_test.cpp` | Which venue a consumer believes: the rules of `wire_v5.md` as a table of cases shared with the Rust codec |
 | `shard_test.cpp` | A shard driven by hand: reports, market events, stalls, journaling, replay, sessions closing, and finishing the last command when told to stop |
 | `net_test.cpp` | Address parsing, TCP and UDP sockets, the poller |
 | `perf_test.cpp` | Histogram buckets and percentiles |
@@ -153,7 +159,7 @@ at a time in a private copy of the repository, rebuilds, and confirms that
 a test fails.
 
 ```bash
-tools/seeded_bugs.py                # all 347, about 160 minutes on two CPUs
+tools/seeded_bugs.py                # all 378, about three hours on two CPUs
 tools/seeded_bugs.py --only capi    # the ones whose label matches
 tools/seeded_bugs.py --list
 ```
@@ -175,7 +181,7 @@ the bug back. `tools_selftest` checks on every test run that each entry's
 pattern still occurs exactly once in the source, so the catalogue cannot
 silently rot.
 
-The catalogue is lopsided: 39 of its 347 entries are in `capi/` and `bench/`,
+The catalogue is lopsided: 39 of its 378 entries are in `capi/` and `bench/`,
 12 are from the session work in `gateway/`, 24 are for cancel on disconnect
 15 for heartbeats and silence and 37 for report recovery and repeated
 orders (W-51). Backfilling the older modules is open work.

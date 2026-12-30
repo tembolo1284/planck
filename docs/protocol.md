@@ -802,3 +802,10 @@ enough to review: the C++ codec moved first, in `a87229e`, and for two
 commits the Rust codec still spoke version 4. `planck-wire` 0.5.0 caught
 up in the commit that added the epoch to the feed and recovery headers,
 and the version 4 fixtures went with it.
+
+The rules for which venue to believe are shared the same way.
+`tests/fixtures/wire/following_cases.txt` is a table of cases that both
+codecs are tested against: `wire::Following` in C++ and
+`planck_wire::Following` in Rust, from `planck-wire` 0.5.1. It is not
+under `v5/` because it is not bytes of any one version. See
+[wire_v5.md](wire_v5.md), "The rules as code".

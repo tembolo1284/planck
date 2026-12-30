@@ -18,6 +18,9 @@
 //! - [`recovery`] is how a subscriber gets a snapshot of the books or the
 //!   messages it missed, over TCP. Cut the stream with [`next_frame`],
 //!   then [`RecoveryMessage::decode`].
+//! - [`following`] is how a consumer decides whether the venue that has
+//!   just spoken is the one it follows. Hand [`Following::take`] the
+//!   [`VenueId`] and the epoch from each of the three above.
 //!
 //! Nothing here allocates, does I/O or uses `unsafe`.
 //!
@@ -30,6 +33,7 @@
 
 mod codec;
 pub mod error;
+pub mod following;
 pub mod frame;
 pub mod market_data;
 pub mod order_entry;
@@ -38,6 +42,7 @@ pub mod types;
 
 pub use codec::Message;
 pub use error::WireError;
+pub use following::{Following, Verdict};
 pub use frame::{Frame, next_frame};
 pub use market_data::{MdAddOrder, MdDeleted, MdExecuted, MdMessage, Packet, PacketHeader};
 pub use order_entry::{

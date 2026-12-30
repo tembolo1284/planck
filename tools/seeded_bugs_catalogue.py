@@ -26,6 +26,7 @@ LOGIN_TESTS = "Gateway|Credentials|apps_smoke"
 RECOVERY_TESTS = "Gateway|apps_smoke"
 SHARD = "src/engine/shard.cpp"
 SHARD_HEADER = "include/planck/engine/shard.hpp"
+FOLLOWING = "include/planck/wire/following.hpp"
 CLOSE_TESTS = "Shard|Flows|Seeds|Journal|apps_smoke"
 
 BUGS = [
@@ -1490,4 +1491,40 @@ BUGS = [
      "tests": "wire_identity_smoke",
      "find": "    if (twin > watch.twin_told) {",
      "replace": "    if (twin > watch.twin_told + 100) {"},
+
+    # ---- wire v5: the consumers' rules as one function ----
+    # The Rust copy is not planted in: the shared cases are what hold it to
+    # this one.
+    {"label": "follow: a generation below the floor is accepted", "file": FOLLOWING,
+     "tests": "Following",
+     "find": "        if (seen.generation < venue.generation) {",
+     "replace": "        if (seen.generation + 1 < venue.generation) {"},
+    {"label": "follow: a twin is taken for the start followed", "file": FOLLOWING,
+     "tests": "Following",
+     "find": "        if (epoch != 0 && seen_epoch != 0 && seen_epoch != epoch) {",
+     "replace": "        if (epoch != 0 && seen_epoch != 0 && seen_epoch == epoch) {"},
+    {"label": "follow: an epoch of zero is taken for a twin", "file": FOLLOWING,
+     "tests": "Following",
+     "find": "        if (epoch != 0 && seen_epoch != 0 && seen_epoch != epoch) {",
+     "replace": "        if (epoch != 0 && seen_epoch != epoch) {"},
+    {"label": "follow: another history is accepted at a higher generation", "file": FOLLOWING,
+     "tests": "Following",
+     "find": "        if (!seen.same_history(venue)) {",
+     "replace": "        if (!seen.same_history(venue) && seen.generation <= venue.generation) {"},
+    {"label": "follow: an unmanaged venue is accepted without leave", "file": FOLLOWING,
+     "tests": "Following",
+     "find": "            if (!allow_unmanaged) {",
+     "replace": "            if (!allow_unmanaged && !started) {"},
+    {"label": "follow: a managed venue replaces an unmanaged one", "file": FOLLOWING,
+     "tests": "Following",
+     "find": "            return started ? Verdict::WrongHistory : Verdict::First;",
+     "replace": "            return Verdict::First;"},
+    {"label": "follow: a refusal moves what is followed", "file": FOLLOWING,
+     "tests": "Following",
+     "find": "        if (!accepted(verdict)) {\n            return verdict;\n        }\n",
+     "replace": ""},
+    {"label": "follow: a later generation keeps the epoch of the one before", "file": FOLLOWING,
+     "tests": "Following",
+     "find": "            venue = seen;\n            epoch = seen_epoch;",
+     "replace": "            venue = seen;"},
 ]

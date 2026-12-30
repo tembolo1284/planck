@@ -1,0 +1,81 @@
+# What a consumer makes of a venue: rules 1 to 7 of "What a consumer does"
+# in docs/wire_v5.md, as cases. Both codecs read this file and must agree
+# with every line: tests/unit/following_test.cpp for
+# include/planck/wire/following.hpp, and rust/planck-wire/tests/following.rs
+# for rust/planck-wire/src/following.rs.
+#
+# One case per line, in three parts with a bar between them:
+#
+#   before:  started high low generation epoch allow_unmanaged
+#   seen:    high low generation epoch
+#   after:   verdict started high low generation epoch
+#
+# "before" is what the consumer follows, "seen" is the venue that speaks,
+# and "after" is the verdict and what the consumer follows once it has
+# taken it. A refusal changes nothing. Numbers are decimal.
+
+# ---- rule 1: the first venue accepted is the one followed ----
+0 0 0 0 0 0 | 7 9 1 100 | First 1 7 9 1 100
+0 0 0 0 0 0 | 7 9 4 100 | First 1 7 9 4 100
+0 0 0 0 0 1 | 7 9 1 100 | First 1 7 9 1 100
+# A history that was configured and never seen: generation 0, no epoch.
+0 7 9 0 0 0 | 7 9 1 100 | First 1 7 9 1 100
+0 7 9 0 0 0 | 7 9 6 100 | First 1 7 9 6 100
+# The first start it hears of has no epoch to give.
+0 7 9 0 0 0 | 7 9 1 0 | First 1 7 9 1 0
+
+# ---- the start already followed ----
+1 7 9 3 100 0 | 7 9 3 100 | Same 1 7 9 3 100
+# An epoch of zero names no start: it is never a twin.
+1 7 9 3 100 0 | 7 9 3 0 | Same 1 7 9 3 100
+# The epoch was not known, and is learnt.
+1 7 9 3 0 0 | 7 9 3 100 | Same 1 7 9 3 100
+1 7 9 3 0 0 | 7 9 3 0 | Same 1 7 9 3 0
+
+# ---- rule 2: another history is refused ----
+1 7 9 3 100 0 | 7 8 3 100 | WrongHistory 1 7 9 3 100
+1 7 9 3 100 0 | 6 9 3 100 | WrongHistory 1 7 9 3 100
+1 7 9 3 100 0 | 9 7 3 100 | WrongHistory 1 7 9 3 100
+# Even at a higher generation: a consumer never changes history by itself.
+1 7 9 3 100 0 | 7 8 9 100 | WrongHistory 1 7 9 3 100
+# And before any start was accepted, if a history was configured.
+0 7 9 0 0 0 | 7 8 1 100 | WrongHistory 0 7 9 0 0
+0 7 9 0 0 1 | 7 8 1 100 | WrongHistory 0 7 9 0 0
+
+# ---- rule 3: a generation below the highest seen is refused ----
+1 7 9 3 100 0 | 7 9 2 100 | Stale 1 7 9 3 100
+1 7 9 3 100 0 | 7 9 2 50 | Stale 1 7 9 3 100
+1 7 9 3 100 0 | 7 9 0 0 | Stale 1 7 9 3 100
+# A floor kept across the consumer's own restart still holds (rule 6).
+0 7 9 3 100 0 | 7 9 2 50 | Stale 0 7 9 3 100
+
+# ---- rule 4: the same generation under another epoch is a twin ----
+1 7 9 3 100 0 | 7 9 3 101 | Twin 1 7 9 3 100
+1 7 9 3 100 1 | 7 9 3 99 | Twin 1 7 9 3 100
+# Kept across the consumer's own restart, with its epoch (rule 6).
+0 7 9 3 100 0 | 7 9 3 101 | Twin 0 7 9 3 100
+0 7 9 3 100 0 | 7 9 3 100 | First 1 7 9 3 100
+
+# ---- rule 5: a higher generation is accepted and is the new floor ----
+1 7 9 3 100 0 | 7 9 4 200 | Newer 1 7 9 4 200
+1 7 9 3 100 0 | 7 9 9 200 | Newer 1 7 9 9 200
+# Its epoch replaces the old one, even when it gives none.
+1 7 9 3 100 0 | 7 9 4 0 | Newer 1 7 9 4 0
+# The new start happens to reuse the old epoch: still a new generation.
+1 7 9 3 100 0 | 7 9 4 100 | Newer 1 7 9 4 100
+# After its own restart a consumer holds nothing, so this is a first start.
+0 7 9 3 100 0 | 7 9 4 200 | First 1 7 9 4 200
+
+# ---- rule 7: an unmanaged venue only where it is allowed ----
+0 0 0 0 0 0 | 0 0 0 100 | Unmanaged 0 0 0 0 0
+1 0 0 0 100 0 | 0 0 0 100 | Unmanaged 1 0 0 0 100
+0 0 0 0 0 1 | 0 0 0 100 | First 1 0 0 0 100
+1 0 0 0 100 1 | 0 0 0 100 | Same 1 0 0 0 100
+# Epochs of an unmanaged venue are not compared.
+1 0 0 0 100 1 | 0 0 0 101 | Same 1 0 0 0 100
+1 0 0 0 0 1 | 0 0 0 101 | Same 1 0 0 0 101
+# A consumer that expects a history is not given a venue without one.
+1 7 9 3 100 1 | 0 0 0 100 | WrongHistory 1 7 9 3 100
+0 7 9 0 0 1 | 0 0 0 100 | WrongHistory 0 7 9 0 0
+# A consumer that follows an unmanaged venue is not moved to a managed one.
+1 0 0 0 100 1 | 7 9 1 100 | WrongHistory 1 0 0 0 100

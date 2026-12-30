@@ -141,6 +141,42 @@ venue says: a client, a feed subscriber, a standby, and the programs in
    generation and epoch, and rules 3 to 5 do not override it. faraday
    keeps such a record: a chain of terms, each naming one start.
 
+### The rules as code
+
+Rules 1 to 7 are one function, written once in each codec, so that a
+consumer in either language gives the same answer:
+
+| Where | What |
+|-------|------|
+| `include/planck/wire/following.hpp` | `wire::Following` and `wire::Verdict` |
+| `rust/planck-wire/src/following.rs` | `planck_wire::Following` and `Verdict`, from 0.5.1 |
+| `tests/fixtures/wire/following_cases.txt` | The cases both are tested against, one to a line |
+
+A consumer keeps one `Following` for each venue it talks to: the history
+it expects with the highest generation seen, the epoch of that generation,
+and whether it allows an unmanaged venue. It hands `take()` the `VenueId`
+and the epoch from every `LoginAccepted`, every feed datagram and the head
+of every snapshot and replay, and acts on the verdict:
+
+| Verdict | Rule | Meaning | What to do |
+|---------|-----:|---------|------------|
+| `Same` | | The start already followed | Carry on |
+| `First` | 1 | Nothing was followed yet | Follow it |
+| `Newer` | 5 | A later generation | Follow it. Drop what was held: take a snapshot, reconcile orders |
+| `WrongHistory` | 2 | Another history, or none where one was expected | Refuse it |
+| `Stale` | 3 | A generation below the highest seen | Refuse it |
+| `Twin` | 4 | The generation followed, under another epoch | Refuse it, stay, and say so loudly |
+| `Unmanaged` | 7 | An all-zero identity that was not allowed | Refuse it |
+
+A refusal changes nothing in the `Following`. Rule 6 is the consumer's
+part: keep the `Following` wherever anything else is kept across a
+restart. Rule 8 is not in the function, because an ownership record is
+not on the wire: a consumer that has one asks it first.
+
+Two things the function does not judge. An epoch of zero names no start,
+so it is never a twin. And the epochs of an unmanaged venue are not
+compared, because nothing orders them and no fencing is promised there.
+
 ## What this does not do
 
 - **Revised: the generation orders the starts of one directory, not of a
@@ -197,7 +233,7 @@ venue says: a client, a feed subscriber, a standby, and the programs in
 | Step | Where | What | State |
 |-----:|-------|------|-------|
 | V1 | planck | `VenueId` in the wire types and both codecs, the feed header, login and recovery messages, version 5 fixtures, `planck-wire` 0.5.0 | done. Both codecs speak version 5 with the epoch beside the identity, against the same fixtures. |
-| V2 | planck | The gateway, publisher, recovery service and the programs in `apps/` fill in and check the identity and the epoch, twins included. `planckd` goes on printing, in its startup identity line, the epoch it will put on the wire. faraday runs its drills against this step alone: it needs `planckd`, `planck-state-audit` and `planck-replay`, and does not wait for V4 | V2a done: the venue fills. The gateway names the venue in every `LoginAccepted`, the publisher in every datagram with the epoch beside it, and the recovery service at the head of every snapshot and replay. `planckd` takes all of it from one place, so the epoch in its startup line is the epoch on all three, and an unmanaged venue names one start on all three as well. `wire_identity_smoke.py` reads it off raw sockets. V2b under way: the venue refuses at login as rule 5 says, with `WrongVenue`, `StaleVenue` and `TwinVenue`, and warns its operator of the last two. The same script logs in against a real `planckd` to see each. Still to do: the receiver and the programs in `apps/` follow the consumers' rules. |
+| V2 | planck | The gateway, publisher, recovery service and the programs in `apps/` fill in and check the identity and the epoch, twins included. `planckd` goes on printing, in its startup identity line, the epoch it will put on the wire. faraday runs its drills against this step alone: it needs `planckd`, `planck-state-audit` and `planck-replay`, and does not wait for V4 | V2a done: the venue fills. The gateway names the venue in every `LoginAccepted`, the publisher in every datagram with the epoch beside it, and the recovery service at the head of every snapshot and replay. `planckd` takes all of it from one place, so the epoch in its startup line is the epoch on all three, and an unmanaged venue names one start on all three as well. `wire_identity_smoke.py` reads it off raw sockets. V2b under way: the venue refuses at login as rule 5 says, with `WrongVenue`, `StaleVenue` and `TwinVenue`, and warns its operator of the last two. The same script logs in against a real `planckd` to see each. The consumers' rules are one function in both codecs, `Following`, tested against one file of cases (`planck-wire` 0.5.1). Still to do: the receiver and the programs in `apps/` use it. |
 | V3 | planck | Replication link version 2, the standby keeps the identity, `--identity` with `--replicate`, the generation committed before any port opens | |
 | V4 | maxwell, pauli, faraday | The consumers move to version 5 and follow the rules above | |
 

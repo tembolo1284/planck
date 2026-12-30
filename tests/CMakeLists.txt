@@ -59,6 +59,7 @@ planck_add_test(planck_unit_tests LABEL unit SOURCES
     unit/order_book_test.cpp
     unit/wire_test.cpp
     unit/wire_fixture_test.cpp
+    unit/following_test.cpp
     unit/book_image_test.cpp
     unit/replayed_reports_test.cpp
     unit/shard_test.cpp
