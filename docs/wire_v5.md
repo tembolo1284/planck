@@ -149,7 +149,7 @@ venue says: a client, a feed subscriber, a standby, and the programs in
   which start owns a history. That is an ownership record, and a consumer
   without one has the order of generations and nothing better. Whether
   `planckd` itself should refuse to open its ports without a grant from
-  such a record is open: D-23.
+  such a record is put off until faraday has drilled against V2: D-23.
 - **A primary cut off from everything cannot learn that it is stale.**
   What contains it is consumers refusing the lower generation, and strict
   `--wait-for-standby`, under which it answers nobody (D-22).

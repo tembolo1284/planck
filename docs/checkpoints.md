@@ -26,6 +26,11 @@ catalogue.
 
 Capture requires the configured shard count.
 
+`state/` is ignored by git. A venue's journals,
+identity and checkpoints belong to the machine that
+runs it, and a copy of them is a second venue with
+the same history and generation (S-46).
+
 The manifest is stored as:
 
 ```text

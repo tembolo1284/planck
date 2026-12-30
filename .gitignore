@@ -77,6 +77,10 @@ __pycache__/
 # there is no lock file worth keeping.
 /rust/*/target/
 /rust/*/Cargo.lock
+# A venue's journals, identity and checkpoints. They belong to the machine
+# that runs the venue. A copy of them is a second venue with the same
+# history and the same generation (S-46).
+/state/
 # The scripts that carry a step's edits into the tree. Run them from where
 # they were downloaded: they are not part of the project.
 /step*.py
