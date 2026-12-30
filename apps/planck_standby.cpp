@@ -37,13 +37,20 @@ constexpr char kUsage[] =
     "  --journal-sync MS        have what arrives on disk within this long. 0 syncs\n"
     "                           every batch as it arrives                    (10)\n"
     "  --stats SECONDS          say how far it has got this often. 0: never   (5)\n"
+    "  --allow-unmanaged        follow a venue started without --identity\n"
     "\n"
-    "The files it writes are the primary's, byte for byte, as far as they go. To take\n"
-    "over from a primary that is gone: stop this, and start planckd with the same\n"
-    "options as the primary and --journal DIR.\n"
+    "The files it writes are the primary's, byte for byte, as far as they go, and so\n"
+    "is venue.identity if the primary has one. To take over from a primary that is\n"
+    "gone: stop this, and start planckd with the same options as the primary and\n"
+    "--journal DIR. With an identity that is --identity resume, which makes the venue\n"
+    "the next generation of the same history.\n"
     "\n"
-    "Exit status: 0 when stopped by a signal, 3 if this copy and the primary's journal\n"
-    "are not the same history, in which case nothing here is changed.\n";
+    "A copy follows one history. It will not follow another, nor an earlier\n"
+    "generation than it has followed, nor that generation under another epoch.\n"
+    "\n"
+    "Exit status: 0 when stopped by a signal, 3 if this copy and the primary are not\n"
+    "the same history or the primary is not one to follow, in which case nothing here\n"
+    "is changed.\n";
 
 void explain(replication::Verdict why, std::uint16_t shard) noexcept {
     const std::string_view name = replication::to_string(why);
@@ -113,22 +120,30 @@ void report(const replication::Receiver& receiver, const char* what) noexcept {
     }
 }
 
+// Which venue the copy follows, in planckd's own words.
+void say_which(const replication::Receiver& receiver, const char* what) noexcept {
+    const planck::wire::Following& follows = receiver.follows();
+    if (follows.venue.managed()) {
+        std::printf("%s %s\n", what,
+                    apps::format_venue(follows.venue, follows.epoch).c_str());
+    }
+}
+
 int run(net::Endpoint primary, std::string_view directory, std::uint32_t sync_ms,
-        std::uint32_t stats_seconds) noexcept {
+        std::uint32_t stats_seconds, bool allow_unmanaged) noexcept {
+    // Held until the receiver has stopped writing. It is also where the
+    // primary's identity is kept.
     planck::journal::IdentityStore ownership;
     if (!apps::open_journal("planck-standby", directory.data(),
-                            planck::journal::IdentityMode::Legacy, 0, ownership)) {
+                            planck::journal::IdentityMode::Standby, 0, ownership)) {
         return 1;
     }
     replication::ReceiverConfig config;
     config.primary = primary;
     config.directory = directory;
+    config.identity = &ownership;
+    config.allow_unmanaged = allow_unmanaged;
     config.sync_interval = core::Nanos{std::uint64_t{sync_ms} * 1'000'000};
-    // Until this program has a store to keep an identity in and an option
-    // to say otherwise, which is the next step, it follows what it always
-    // followed: a venue with no identity. planckd does not yet let a venue
-    // that has one be followed.
-    config.allow_unmanaged = true;
     // Too big for the stack.
     const std::unique_ptr<replication::Receiver> receiver{new replication::Receiver};
     if (const Status status = receiver->init(config); !ok(status)) {
@@ -140,6 +155,7 @@ int run(net::Endpoint primary, std::string_view directory, std::uint32_t sync_ms
     std::printf("standby of %s, journal in %.*s, synced within %u ms\n",
                 apps::format_endpoint(primary).c_str(), static_cast<int>(directory.size()),
                 directory.data(), sync_ms);
+    say_which(*receiver, "this copy follows");
 
     const std::atomic<bool>& stop = apps::stop_on_signal();
     const timespec nap{.tv_sec = 0, .tv_nsec = 100'000};
@@ -153,6 +169,7 @@ int run(net::Endpoint primary, std::string_view directory, std::uint32_t sync_ms
         if (receiver->following() != following) {
             following = receiver->following();
             if (following) {
+                say_which(*receiver, "primary");
                 report(*receiver, "following from");
             } else {
                 std::printf("lost the primary. Trying again\n");
@@ -185,6 +202,7 @@ int main(int argc, char** argv) {
     std::string_view directory{};
     std::uint32_t sync_ms = 10;
     std::uint32_t stats_seconds = 5;
+    const bool allow_unmanaged = args.flag("--allow-unmanaged");
     if (!args.endpoint("--primary", primary) || !args.text("--journal", directory) ||
         !args.number<std::uint32_t>("--journal-sync", sync_ms, 0, 60'000) ||
         !args.number<std::uint32_t>("--stats", stats_seconds, 0, 86'400) || !args.finish()) {
@@ -194,5 +212,5 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "planck-standby: needs --primary and --journal\n");
         return 2;
     }
-    return run(primary, directory, sync_ms, stats_seconds);
+    return run(primary, directory, sync_ms, stats_seconds, allow_unmanaged);
 }

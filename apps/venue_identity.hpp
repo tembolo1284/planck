@@ -16,13 +16,13 @@ namespace planck::apps {
 [[nodiscard]] bool valid_identity_options(
     journal::IdentityMode mode,
     bool journaling,
-    bool durable,
-    bool replication
+    bool durable
 ) noexcept;
 
-// The directory string must be a NUL-terminated argument. Managed
-// directories must already exist. The caller keeps store alive until all
-// journal writers have stopped. In legacy standby mode shards can be zero.
+// The directory string must be a NUL-terminated argument. A venue's
+// managed directory must already exist. A legacy one and a standby's are
+// made if they are not there. The caller keeps store alive until all
+// journal writers have stopped. For a standby shards can be zero.
 [[nodiscard]] bool open_journal(
     const char* program,
     const char* directory,

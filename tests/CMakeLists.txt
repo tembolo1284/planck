@@ -196,6 +196,14 @@ if(TARGET planckd)
                          ${CMAKE_CURRENT_SOURCE_DIR}/e2e/client_following_smoke.py
                          $<TARGET_FILE_DIR:planckd>)
         set_tests_properties(client_following_smoke PROPERTIES LABELS e2e TIMEOUT 180)
+
+        # And the standby: planck-standby beside a real planckd that has an
+        # identity, through a restart, a promotion and the old venue's return.
+        add_test(NAME standby_identity_smoke
+                 COMMAND ${Python3_EXECUTABLE} -IB
+                         ${CMAKE_CURRENT_SOURCE_DIR}/e2e/standby_identity_smoke.py
+                         $<TARGET_FILE_DIR:planckd>)
+        set_tests_properties(standby_identity_smoke PROPERTIES LABELS e2e TIMEOUT 180)
     endif()
 
     add_test(

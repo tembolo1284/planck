@@ -31,7 +31,7 @@ planckd [options]
 | `--journal-sync MS` | 10, or 0 with `--durable` | Longest a command may wait to reach the disk. 0 syncs after every write. |
 | `--durable` | off | Tell nobody what a command did until it is on disk: no report to a client, nothing on the feed. Needs `--journal`, and makes `--journal-sync` default to 0. Every answer then waits for one sync. |
 | `--on-journal-failure stop\|continue` | stop | What a venue does when it can no longer write its journal. `stop` shuts it down. `continue` carries on unrecorded. Not allowed with `--durable`. |
-| `--replicate ADDRESS:PORT` | none | Let a standby (`planck-standby`) connect here and be sent the journal as it is written. Needs `--journal`. See "A standby". |
+| `--replicate ADDRESS:PORT` | none | Let a standby (`planck-standby`) connect here and be sent the journal as it is written. Needs `--journal`. A venue with `--identity` tells the standby which venue it is, and the standby keeps that. See "A standby". |
 | `--wait-for-standby received\|disk` | off | Tell nobody what a command did until the standby has it: `received`, in its file, or `disk`, forced to its disk as well. Needs `--replicate`. With no standby keeping up, nobody is told anything. See "Answers that wait for the standby". |
 | `--standby-patience MS` | 0 | With `--wait-for-standby`: after commands have waited this long for the standby, go on without it until it has caught up. 0 never does, and `--stall-limit` then stops the venue. Must be shorter than `--stall-limit`. |
 | `--stall-limit MS` | 10000 | Stop the venue if a shard has handed nothing over, or the journal's disk has not answered a sync, or with `--wait-for-standby` commands have waited for the standby, for this long. It warns at half of it. 0 waits for ever. See "When something is stuck". |
@@ -409,6 +409,32 @@ It may be started before the primary, or after, or stopped and started
 again. It carries on from what it holds. If the primary goes away it says
 `lost the primary. Trying again` and tries four times a second.
 
+**Which venue it follows** (S-50, S-51). A venue started with `--identity`
+tells the standby which venue it is and which start of it, before
+anything else. The standby prints it, in `planckd`'s own words, each time
+it begins to follow:
+
+```
+primary history=5b1e... generation=4 epoch=1193046
+following from shard=0 written=48211 synced=48211
+```
+
+and writes it to `venue.identity` in its own directory before it takes a
+record. That file is then the primary's, byte for byte, as the journal
+files are. A standby started on a copy that has one says so first, as
+`this copy follows history=... generation=... epoch=...`.
+
+A copy follows one history. The same venue started again is the next
+generation, and the standby follows it and keeps that instead. It will
+not follow another history, an earlier generation than it has followed,
+or the generation it follows under another epoch: see "A standby that
+will not follow".
+
+A venue started without `--identity` is followed only by a standby given
+`--allow-unmanaged`, and only into a copy that has no identity. Nothing
+tells such a venue from another, so the only check is the journal's own
+contents.
+
 **The link must be private.** It is not authenticated or encrypted, and
 the journal is every order of every client (W-128).
 
@@ -423,7 +449,11 @@ When the primary is lost:
    last record of each shard, and exits 0.
 3. Start `planckd` on the standby's directory, with the same `--shards`,
    `--symbols`, `--orders` and price band as the primary. The journal
-   refuses any others.
+   refuses any others. If the primary had an identity, so has the copy,
+   and the venue is started with `--identity resume`: it is then the next
+   generation of the same history, which is what clients, subscribers and
+   other standbys go by to tell it from the venue it replaces. `planckd`
+   refuses to start on such a copy without `--identity resume`.
 4. Point clients and subscribers at the new address.
 
 The new venue replays the journal like any restart: the same books, the
@@ -512,6 +542,10 @@ real machines has not been measured (W-135).
 | `REFUSED: Diverged` | The same record number holds different things here and there. Two venues ran on one history, or this directory is another venue's. | Find out which. To follow that primary regardless, start the standby on an empty directory and keep this one aside. |
 | `REFUSED: UnknownShard` | The primary's shards are not the ones this copy was made from. | It is another venue, or the primary was started with other options. |
 | `REFUSED: BadVersion` | The two programs are different builds. | Use the same build for both. |
+| `REFUSED: WrongHistory` | This copy and the primary are not one history: they have different identities, or one has an identity and the other none, or the files here were written by a venue that had none. | Check `--primary`. To follow that primary, start the standby on an empty directory and keep this one aside. |
+| `REFUSED: Stale` | The primary is an earlier generation than this copy has followed. It is a venue that was replaced, most likely the old primary started again after a promotion. | Stop that primary. It should not be trading (W-126). Point the standby at the venue that replaced it. |
+| `REFUSED: Twin` | The primary is the generation this copy follows, under another epoch. Two venues were started from one copy of the files, and nothing on the link says which is the rightful one. | Find both, and stop the one that should not be running. |
+| `REFUSED: Unmanaged` | The primary was started without `--identity`, and the standby was not told to allow that. | Give the venue an identity, or the standby `--allow-unmanaged`. |
 
 The link is at version 2 (S-50). A standby of an older build, which
 speaks version 1, is told `BadVersion` by a newer primary. A newer
@@ -738,13 +772,16 @@ Follows a venue and keeps a copy of its journal. See "A standby".
 
 ```
 planck-standby --primary ADDRESS:PORT --journal DIR [--journal-sync MS]
-               [--stats SECONDS]
+               [--stats SECONDS] [--allow-unmanaged]
 ```
+
+`--allow-unmanaged` follows a venue started without `--identity`. Without
+it only a venue that has an identity is followed.
 
 | Exit | Meaning |
 |-----:|---------|
 | 0 | Stopped by a signal, with everything it had on disk |
-| 3 | Refused: this copy and the primary's journal are not one history |
+| 3 | Refused: this copy and the primary are not one history, or the primary is not one to follow |
 | 1 | Could not start |
 
 ### planck-replay

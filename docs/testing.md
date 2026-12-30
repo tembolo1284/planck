@@ -1,6 +1,6 @@
 # Testing
 
-580 tests. This page says how to run them, what each group proves, and what
+581 tests. This page says how to run them, what each group proves, and what
 is expected of new code.
 
 ## Running
@@ -41,11 +41,11 @@ Each test has a label. `-L` selects by it.
 | `property` | 33 | Random runs against an independent model | `planck_property_tests` |
 | `integration` | 205 | More than one thread, or real sockets on loopback | `planck_integration_tests` |
 | `capi` | 21 | The C library, from C++, C and Python | `planck_capi_tests`, `planck_capi_smoke`, two scripts |
-| `e2e` | 11 | The programs as separate processes | `apps_smoke.sh`, `venue_identity_smoke.sh`, `wire_identity_smoke.py`, `feed_following_smoke.py`, `client_following_smoke.py`, `instrument_smoke.sh`, `replication_smoke.sh`, `standby_wait_smoke.sh`, `bench_smoke.sh`, `checkpoint_smoke.sh`, `state_audit_smoke.sh` |
+| `e2e` | 12 | The programs as separate processes | `apps_smoke.sh`, `venue_identity_smoke.sh`, `wire_identity_smoke.py`, `feed_following_smoke.py`, `client_following_smoke.py`, `standby_identity_smoke.py`, `instrument_smoke.sh`, `replication_smoke.sh`, `standby_wait_smoke.sh`, `bench_smoke.sh`, `checkpoint_smoke.sh`, `state_audit_smoke.sh` |
 | `tools` | 3 | The scripts and the house rules | `scripts_smoke.sh`, `check_style.py`, `test_tools.py` |
 | `rust` | 1 | The Rust codec in `rust/planck-wire`, run through `cargo test` | `cargo`. Left out where there is none. |
 
-Sanitizer builds run 579, because the Python test of the C library is
+Sanitizer builds run 580, because the Python test of the C library is
 skipped there. So does a machine without Python's `cffi`. A machine
 without `cargo` runs one fewer again.
 
@@ -160,6 +160,22 @@ the primary reads what the standby says of itself, and checks that a
 primary of another link version, one that names no start, and a layout
 sent before a greeting are not followed.
 
+`standby_identity_smoke.py` does it with the programs. `planck-standby`
+follows a real `planckd` that has an identity and `--replicate`, says
+which start it follows, and must end with the venue's `venue.identity`
+and journal, byte for byte. The venue is started again and the standby
+must follow the next generation and keep that. The venue is then killed
+and a venue started on the copy with `--identity resume`, which must be
+the next generation of the same history, and a second standby follows it
+through one more restart. Then the first venue is started again on its
+own directory. The second standby must refuse it as `Stale`, and after
+one more start, when the generations are equal, as `Twin`. It must refuse
+a venue of another history and a venue with no identity, and hold the
+same bytes after each refusal as before. Last, a standby follows a venue
+with no identity only when told to allow one, keeps no identity for it,
+and a copy made that way is not given the identity of a venue that has
+one.
+
 `apps_smoke.sh` starts `planckd`, trades through it with `planck-client`,
 watches the feed with `planck-mdtap`, kills the venue with `kill -9`,
 restarts it from the journal and checks that the feed carried over and that
@@ -199,7 +215,7 @@ at a time in a private copy of the repository, rebuilds, and confirms that
 a test fails.
 
 ```bash
-tools/seeded_bugs.py                # all 438, about three hours on two CPUs
+tools/seeded_bugs.py                # all 450, about three hours on two CPUs
 tools/seeded_bugs.py --only capi    # the ones whose label matches
 tools/seeded_bugs.py --list
 ```
@@ -221,7 +237,7 @@ the bug back. `tools_selftest` checks on every test run that each entry's
 pattern still occurs exactly once in the source, so the catalogue cannot
 silently rot.
 
-The catalogue is lopsided: 39 of its 438 entries are in `capi/` and `bench/`,
+The catalogue is lopsided: 39 of its 450 entries are in `capi/` and `bench/`,
 12 are from the session work in `gateway/`, 24 are for cancel on disconnect
 15 for heartbeats and silence and 37 for report recovery and repeated
 orders (W-51). Backfilling the older modules is open work.

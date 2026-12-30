@@ -94,18 +94,16 @@ bool parse_identity_mode(
 bool valid_identity_options(
     IdentityMode mode,
     bool journaling,
-    bool durable,
-    bool replication
+    bool durable
 ) noexcept {
     if (mode == IdentityMode::Legacy) {
         return true;
     }
 
-    if (!journaling || !durable || replication) {
+    if (!journaling || !durable) {
         std::fprintf(
             stderr,
-            "planckd: managed identity needs --journal and --durable; "
-            "replication is not supported yet\n"
+            "planckd: managed identity needs --journal and --durable\n"
         );
 
         return false;
@@ -121,7 +119,8 @@ bool open_journal(
     std::uint32_t shards,
     journal::IdentityStore& store
 ) noexcept {
-    if (mode == IdentityMode::Legacy &&
+    if ((mode == IdentityMode::Legacy ||
+         mode == IdentityMode::Standby) &&
         ::mkdir(directory, 0755) != 0 && errno != EEXIST) {
         std::fprintf(
             stderr,

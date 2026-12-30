@@ -35,6 +35,8 @@ IDENTITY = "src/journal/identity.cpp"
 LINK_SENDER = "src/replication/sender.cpp"
 LINK_RECEIVER = "src/replication/receiver.cpp"
 LINK_TESTS = "Replication"
+STANDBY = "apps/planck_standby.cpp"
+LINK_SMOKE = "standby_identity_smoke"
 IDENTITY_TESTS = "^venue_identity$"
 CLOSE_TESTS = "Shard|Flows|Seeds|Journal|apps_smoke"
 
@@ -1800,4 +1802,55 @@ BUGS = [
      "file": LINK_RECEIVER, "tests": LINK_TESTS,
      "find": " ||\n        (config.identity != nullptr && !config.identity->is_open())) {",
      "replace": ") {"},
+
+    # ---- wire v5, V3: the programs at either end of the link ----
+    {"label": "v5 standby: planckd does not tell its standby which venue it is",
+     "file": "apps/planckd.cpp", "tests": LINK_SMOKE,
+     "find": "    config.venue = options.venue;\n    config.epoch = options.identity_epoch;\n"
+             "    std::array<engine::Shard*",
+     "replace": "    config.epoch = options.identity_epoch;\n    std::array<engine::Shard*"},
+    {"label": "v5 standby: planckd does not tell its standby which start it is",
+     "file": "apps/planckd.cpp", "tests": LINK_SMOKE,
+     "find": "    config.venue = options.venue;\n    config.epoch = options.identity_epoch;\n"
+             "    std::array<engine::Shard*",
+     "replace": "    config.venue = options.venue;\n    std::array<engine::Shard*"},
+    {"label": "v5 standby: a venue with an identity may not be followed",
+     "file": "apps/venue_identity.cpp", "tests": LINK_SMOKE,
+     "find": "    if (!journaling || !durable) {",
+     "replace": "    if (!journaling || durable) {"},
+    {"label": "v5 standby: a standby's directory is not made for it",
+     "file": "apps/venue_identity.cpp", "tests": LINK_SMOKE + "|replication_smoke",
+     "find": "    if ((mode == IdentityMode::Legacy ||\n         mode == IdentityMode::Standby) &&",
+     "replace": "    if (mode == IdentityMode::Legacy &&"},
+    {"label": "v5 standby: the standby owns its directory as a venue with no identity would",
+     "file": STANDBY, "tests": LINK_SMOKE,
+     "find": "planck::journal::IdentityMode::Standby, 0, ownership)",
+     "replace": "planck::journal::IdentityMode::Legacy, 0, ownership)"},
+    {"label": "v5 standby: the standby has nowhere to keep an identity", "file": STANDBY,
+     "tests": LINK_SMOKE,
+     "find": "    config.identity = &ownership;\n",
+     "replace": ""},
+    {"label": "v5 standby: --allow-unmanaged is read and not used", "file": STANDBY,
+     "tests": LINK_SMOKE + "|replication_smoke",
+     "find": "    config.allow_unmanaged = allow_unmanaged;\n",
+     "replace": "    config.allow_unmanaged = allow_unmanaged && directory.empty();\n"},
+    {"label": "v5 standby: a venue with no identity is followed without being asked",
+     "file": STANDBY, "tests": LINK_SMOKE,
+     "find": "    config.allow_unmanaged = allow_unmanaged;\n",
+     "replace": "    config.allow_unmanaged = allow_unmanaged || !directory.empty();\n"},
+    {"label": "v5 standby: the standby does not say which venue it follows", "file": STANDBY,
+     "tests": LINK_SMOKE,
+     "find": "                say_which(*receiver, \"primary\");\n",
+     "replace": ""},
+    {"label": "v5 standby: the standby does not say what its copy held", "file": STANDBY,
+     "tests": LINK_SMOKE + "|venue_identity_smoke",
+     "find": "    say_which(*receiver, \"this copy follows\");\n",
+     "replace": ""},
+    {"label": "v5 standby: Stale is not explained", "file": STANDBY, "tests": LINK_SMOKE,
+     "find": "It is a venue that was replaced, and it should \"",
+     "replace": "It is an older venue, and it should \""},
+    {"label": "v5 standby: an unmanaged primary is refused without saying how to allow it",
+     "file": STANDBY, "tests": LINK_SMOKE,
+     "find": "all the same, give --allow-unmanaged.\\n\");",
+     "replace": "all the same, say so.\\n\");"},
 ]

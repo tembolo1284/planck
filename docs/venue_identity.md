@@ -116,17 +116,20 @@ It does not provide cross-host fencing.
 
 ## Replication compatibility
 
-Managed mode requires --durable and currently refuses --replicate.
+Managed mode requires --durable. It may be used with --replicate
+(wire version 5, step V3, S-51).
 
 Replication link version 2 carries the identity (S-50), and version 1
-is no longer spoken: both ends must be the same build. The programs do
-not use it yet, so the refusal above stands for one more step.
+is no longer spoken: both ends must be the same build. The venue tells
+its standby which venue it is and which start, and the standby keeps it:
+see "A standby's copy".
 
 The recorder's new directory entries are synced before order entry
 starts.
 
-Existing legacy replication and promotion continue to work between
-updated binaries without managed identity.
+Legacy replication and promotion continue to work between updated
+binaries without managed identity, when the standby is given
+--allow-unmanaged.
 
 ## A standby's copy
 
@@ -160,9 +163,13 @@ copy cannot be started as a venue with no identity.
 
 The replication receiver calls `keep()` with what the primary says it
 is, once it has judged the primary to be one to follow and before it
-takes anything else from it (S-50). `planck-standby` does not give its
-receiver a store yet: it still opens its directory in legacy mode, and
-managed mode still refuses `--replicate`. Both change in the next step.
+takes anything else from it (S-50). `planck-standby` opens its directory
+in the standby's mode and gives its receiver that store (S-51).
+
+A standby may therefore be started on any managed directory that no
+process holds, a venue's own included: it is a copy of that history like
+any other. Whether it may follow a given primary from there is decided by
+the identity and then by the journal's contents.
 
 ## Resume validation
 
@@ -241,6 +248,9 @@ ctest --preset gcc-release \
 The end-to-end test verifies local ownership, abrupt termination,
 journal replay, stable history ID, increasing generation,
 changing epochs and recovery of prior execution reports.
+
+`standby_identity_smoke` runs `planck-standby` beside a real `planckd`
+that has an identity: see [testing.md](testing.md).
 
 `venue_identity` runs eleven scenarios without GoogleTest. Three of them
 are the standby's: what it keeps and what it refuses, files that no

@@ -79,7 +79,7 @@ constexpr char kUsage[] =
     "                             Without this anyone may, as any client id.\n"
     "  --journal DIRECTORY        record every command here, and rebuild the books from\n"
     "                             it at startup. Without this a restart starts empty.\n"
-    "  --identity legacy|create|resume  managed modes need --durable; no replication\n"
+    "  --identity legacy|create|resume  managed modes need --durable\n"
     "  --instruments FILE         spot catalog v1; managed journal only\n"
     "  --heartbeat MS             send a heartbeat to a client that has been sent\n"
     "                             nothing for this long. 0 never does.     (1000)\n"
@@ -732,6 +732,10 @@ void replication_main(Venue& venue, const Options& options) noexcept {
     config.directory = options.journal;
     config.shards = std::span<const core::ShardId>{ids.data(), shard_count};
     config.recorder = &venue.journal.recorder;
+    // Who this venue is, as on the other three surfaces. A standby keeps
+    // it, so that a venue started on its copy is the next generation.
+    config.venue = options.venue;
+    config.epoch = options.identity_epoch;
     std::array<engine::Shard*, core::kMaxShards> shards{};
     if (options.waiting_for_standby()) {
         for (std::size_t i = 0; i < shards.size(); ++i) {
@@ -970,7 +974,7 @@ void print_stats(const Venue& venue, std::uint32_t shards) noexcept {
         options.retain_sessions = 0;
     }
     if (!apps::valid_identity_options(options.identity_mode, options.journaling(),
-                                      options.durable, options.replicating())) {
+                                      options.durable)) {
         return false;
     }
     if (options.replicating() && !options.journaling()) {

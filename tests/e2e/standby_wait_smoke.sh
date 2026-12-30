@@ -77,8 +77,8 @@ start_venue() {
 
 # start_standby LOG JOURNAL
 start_standby() {
-    "$bin/planck-standby" --primary "127.0.0.1:$replicate_port" --journal "$2" \
-        --journal-sync 0 --stats 1 > "$work/$1" 2>&1 &
+    "$bin/planck-standby" --allow-unmanaged --primary "127.0.0.1:$replicate_port" \
+        --journal "$2" --journal-sync 0 --stats 1 > "$work/$1" 2>&1 &
     standby_pid=$!
     wait_for "$1" '^following from shard=1 '
 }

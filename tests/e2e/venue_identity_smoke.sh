@@ -98,11 +98,6 @@ expect_rc 2 no_durable \
     "$bin/planckd" \
     --journal "$dir" --identity create
 
-expect_rc 2 replication \
-    "$bin/planckd" "${args[@]}" \
-    --journal "$dir" --identity create \
-    --replicate 127.0.0.1:32001
-
 [[ ! -e "$dir/venue.identity" ]] ||
     fail "invalid options created an identity"
 
@@ -195,10 +190,23 @@ expect_rc 1 old_mode \
     "$bin/planckd" "${args[@]}" \
     --journal "$dir"
 
-expect_rc 1 old_standby \
-    "$bin/planck-standby" \
+# A standby may take the directory: it is a copy of this history like
+# any other (wire v5, V3). With no primary to follow it changes nothing,
+# and runs until it is stopped.
+
+standby_rc=0
+
+timeout -k 2 2 "$bin/planck-standby" \
     --primary 127.0.0.1:32001 \
-    --journal "$dir"
+    --journal "$dir" \
+    > "$work/old_standby.log" 2>&1 || standby_rc=$?
+
+[[ "$standby_rc" == 124 ]] ||
+    fail "old_standby: expected it to run until stopped, got $standby_rc"
+
+grep -q "^this copy follows history=$history generation=1 epoch=$epoch1\$" \
+    "$work/old_standby.log" ||
+    fail "a standby did not say which start its copy follows"
 
 expect_rc 1 duplicate \
     "$bin/planckd" "${args[@]}" \

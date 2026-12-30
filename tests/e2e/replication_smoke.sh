@@ -95,8 +95,8 @@ start_venue venue.log "$work/primary" --replicate "127.0.0.1:$replicate_port"
 expect venue.log "^replication: a standby may follow on 127.0.0.1:$replicate_port\$" \
     "the venue does not say that it can be followed"
 
-"$bin/planck-standby" --primary "127.0.0.1:$replicate_port" --journal "$work/standby" \
-    --journal-sync 1 --stats 1 > "$work/standby.log" 2>&1 &
+"$bin/planck-standby" --allow-unmanaged --primary "127.0.0.1:$replicate_port" \
+    --journal "$work/standby" --journal-sync 1 --stats 1 > "$work/standby.log" 2>&1 &
 standby_pid=$!
 wait_for standby.log '^following from shard=1 '
 
@@ -199,8 +199,8 @@ venue_pid=""
 # The promoted venue has moved on. The copy taken at promotion is an
 # earlier point of the same history, so a standby holding it may follow.
 start_venue venue3.log "$work/standby" --replicate "127.0.0.1:$replicate_port"
-"$bin/planck-standby" --primary "127.0.0.1:$replicate_port" --journal "$work/standby-copy" \
-    --journal-sync 1 --stats 1 > "$work/standby2.log" 2>&1 &
+"$bin/planck-standby" --allow-unmanaged --primary "127.0.0.1:$replicate_port" \
+    --journal "$work/standby-copy" --journal-sync 1 --stats 1 > "$work/standby2.log" 2>&1 &
 standby_pid=$!
 wait_for standby2.log '^following from shard=1 '
 for _ in $(seq 1 100); do
@@ -218,7 +218,7 @@ standby_pid=""
 # way since, so the two histories have parted. Following is refused, the
 # reason is given, and not a byte of the old copy is touched.
 cp -r "$work/primary" "$work/primary-copy"
-timeout 20 "$bin/planck-standby" --primary "127.0.0.1:$replicate_port" \
+timeout 20 "$bin/planck-standby" --allow-unmanaged --primary "127.0.0.1:$replicate_port" \
     --journal "$work/primary" > "$work/standby3.log" 2>&1
 [ $? -eq 3 ] || fail "a standby with another history did not refuse to follow"
 expect standby3.log '^planck-standby: REFUSED: (Diverged|Ahead), shard [01]$' \
