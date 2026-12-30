@@ -10,10 +10,12 @@ and offset given here.
 
 - Protocol version 5. A client that logs in with any other is refused.
   Version 5 put the venue's identity on the wire: [wire_v5.md](wire_v5.md)
-  says why, and what whoever reads it must do with it. The layouts are in
-  place. The venue does not fill the identity in or check it yet, so every
-  `VenueId` below is all zero for now, and so is the epoch beside it in
-  the feed and recovery headers (step V2 there).
+  says why, and what whoever reads it must do with it. The venue fills the
+  identity in: every `VenueId` it sends is the history and generation in
+  its `venue.identity`, and the epoch beside it is the one `planckd` prints
+  when it starts. An unmanaged venue sends an all-zero `VenueId`, and an
+  epoch that still names its start. The venue does not check what a client
+  says it expects yet (step V2b there).
 - Every integer is little-endian. There is no padding inside a message.
 - Reserved bytes must be zero when sent. The venue rejects a client message
   whose reserved bytes are not zero.

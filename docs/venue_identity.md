@@ -35,6 +35,12 @@ After startup the log contains one line of the form:
 identity history=<32 hex digits> generation=1 epoch=<unsigned decimal>
 ```
 
+These three are what the venue says on the wire (wire version 5). The
+history and generation are the `VenueId` in every `LoginAccepted`, every
+feed datagram and at the head of every snapshot and replay. The epoch is
+the one beside it in each of those. A drill that wants to know which
+start it is talking to can compare what it receives with this line.
+
 Use SIGTERM for orderly shutdown.
 
 ## Resume an existing history

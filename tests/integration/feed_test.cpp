@@ -404,6 +404,78 @@ TEST_F(FeedTest, QuietStreamSendsHeartbeats) {
     EXPECT_EQ(header.sequence, 4U) << "a heartbeat carries the next sequence to be used";
 }
 
+// Wire version 5: every datagram names the venue and the start that sent
+// it. Data, heartbeats and retransmissions are all written by one function,
+// and each is checked here because a subscriber checks each.
+TEST_F(FeedTest, EveryDatagramNamesTheVenueAndItsStart) {
+    const wire::VenueId venue{.history_high = 0x0102'0304'0506'0708,
+                              .history_low = 0x1112'1314'1516'1718,
+                              .generation = 9};
+    const std::uint64_t epoch = 0x7766'5544'3322'1101;
+    PublisherConfig config;
+    config.heartbeat_interval = core::Nanos{100'000'000};
+    config.venue = venue;
+    config.epoch = epoch;
+    start(config);
+
+    publish_adds(3);
+    auto datagrams = captured();
+    ASSERT_FALSE(datagrams.empty());
+    for (const auto& datagram : datagrams) {
+        const wire::PacketHeader header = header_of(datagram);
+        EXPECT_NE(header.count, 0);
+        EXPECT_EQ(header.venue, venue);
+        EXPECT_EQ(header.epoch, epoch);
+        EXPECT_EQ(header.version, wire::kProtocolVersion);
+    }
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    static_cast<void>(publisher_->poll());
+    datagrams = captured();
+    ASSERT_EQ(datagrams.size(), 1U);
+    const wire::PacketHeader heartbeat = header_of(datagrams[0]);
+    EXPECT_EQ(heartbeat.count, 0);
+    EXPECT_EQ(heartbeat.venue, venue) << "a heartbeat names the venue too";
+    EXPECT_EQ(heartbeat.epoch, epoch);
+
+    net::Socket asker;
+    ASSERT_EQ(net::udp_open_receiver({net::kLoopback, 0}, asker), Status::Ok);
+    const wire::PacketHeader request{.sequence = 1, .count = 3, .stream_id = 2, .reserved = 0};
+    std::array<std::byte, sizeof(request)> bytes{};
+    std::memcpy(bytes.data(), &request, sizeof(request));
+    ASSERT_EQ(asker.send_to(bytes, server_).status, Status::Ok);
+    std::array<std::byte, wire::kMaxDatagramSize> buffer{};
+    net::Endpoint from;
+    net::IoResult reply;
+    for (int round = 0; round < 2000; ++round) {
+        static_cast<void>(publisher_->poll());
+        reply = asker.receive_from(buffer, from);
+        if (reply.status == Status::Ok) {
+            break;
+        }
+        ::usleep(50);
+    }
+    ASSERT_EQ(reply.status, Status::Ok);
+    ASSERT_GE(reply.bytes, sizeof(wire::PacketHeader));
+    wire::PacketHeader resent;
+    std::memcpy(&resent, buffer.data(), sizeof(resent));
+    EXPECT_EQ(resent.sequence, 1U);
+    EXPECT_EQ(resent.count, 3);
+    EXPECT_EQ(resent.venue, venue) << "a retransmission names the venue too";
+    EXPECT_EQ(resent.epoch, epoch);
+}
+
+TEST_F(FeedTest, APublisherGivenNoIdentityNamesNone) {
+    publish_adds(3);
+    const auto datagrams = captured();
+    ASSERT_FALSE(datagrams.empty());
+    for (const auto& datagram : datagrams) {
+        const wire::PacketHeader header = header_of(datagram);
+        EXPECT_EQ(header.venue, wire::VenueId{});
+        EXPECT_EQ(header.epoch, 0U);
+    }
+}
+
 TEST_F(FeedTest, DuplicateAndForeignDatagramsAreIgnored) {
     publish_adds(4);
     const auto datagrams = captured();

@@ -114,6 +114,8 @@ Status Publisher::init(const PublisherConfig& config) noexcept {
         (static_cast<sys::detail::U128>(config.heartbeat_interval.raw()) * clock_.ticks_per_second()) /
         1'000'000'000U);
     idle_ = config.idle;
+    venue_ = config.venue;
+    epoch_ = config.epoch;
     retransmit_per_address_ = config.retransmit_per_address;
     retransmit_per_second_ = config.retransmit_per_second;
     wall_ = config.clock;
@@ -194,7 +196,9 @@ void Publisher::flush(Stream& stream, const net::Endpoint* to) noexcept {
     const wire::PacketHeader header{.sequence = packet_.first_sequence,
                                     .count = packet_.count,
                                     .stream_id = stream.stream_id,
-                                    .reserved = 0};
+                                    .reserved = 0,
+                                    .venue = venue_,
+                                    .epoch = epoch_};
     std::memcpy(packet_.bytes.data(), &header, sizeof(header));
 
     const std::span<const std::byte> datagram{packet_.bytes.data(), packet_.length};

@@ -1,6 +1,6 @@
 # Testing
 
-530 tests. This page says how to run them, what each group proves, and what
+535 tests. This page says how to run them, what each group proves, and what
 is expected of new code.
 
 ## Running
@@ -37,15 +37,15 @@ Each test has a label. `-L` selects by it.
 
 | Label | Count | What it is | Programs |
 |-------|------:|------------|----------|
-| `unit` | 283 | One module at a time, deterministic, fast | `planck_unit_tests`, `planck_apps_tests`, `planck_bench_tests` |
+| `unit` | 297 | One module at a time, deterministic, fast | `planck_unit_tests`, `planck_apps_tests`, `planck_bench_tests` |
 | `property` | 33 | Random runs against an independent model | `planck_property_tests` |
-| `integration` | 164 | More than one thread, or real sockets on loopback | `planck_integration_tests` |
+| `integration` | 171 | More than one thread, or real sockets on loopback | `planck_integration_tests` |
 | `capi` | 21 | The C library, from C++, C and Python | `planck_capi_tests`, `planck_capi_smoke`, two scripts |
-| `e2e` | 4 | The programs as separate processes | `apps_smoke.sh`, `replication_smoke.sh`, `standby_wait_smoke.sh`, `bench_smoke.sh` |
+| `e2e` | 9 | The programs as separate processes | `apps_smoke.sh`, `venue_identity_smoke.sh`, `wire_identity_smoke.py`, `instrument_smoke.sh`, `replication_smoke.sh`, `standby_wait_smoke.sh`, `bench_smoke.sh`, `checkpoint_smoke.sh`, `state_audit_smoke.sh` |
 | `tools` | 3 | The scripts and the house rules | `scripts_smoke.sh`, `check_style.py`, `test_tools.py` |
 | `rust` | 1 | The Rust codec in `rust/planck-wire`, run through `cargo test` | `cargo`. Left out where there is none. |
 
-Sanitizer builds run 508, because the Python test of the C library is
+Sanitizer builds run 534, because the Python test of the C library is
 skipped there. So does a machine without Python's `cffi`. A machine
 without `cargo` runs one fewer again.
 
@@ -103,6 +103,13 @@ for ever on a single thread, which no shorter run had hit.
 | `journal_thread_test.cpp` | Shard on one thread and recorder on another: every command reaches the file, in order. A shard told to stop while its journal ring is full still journals its last command |
 
 ### e2e (`tests/e2e/`)
+
+`wire_identity_smoke.py` starts `planckd` and reads its identity three
+ways over raw sockets, sharing no code with planck: off a feed datagram,
+out of a `LoginAccepted` and out of a `SnapshotBegin`. All three must name
+the history, generation and epoch in the daemon's startup line. It does
+this for a venue that is created, for the same one resumed, and for an
+unmanaged one, which must name no venue and one start.
 
 `apps_smoke.sh` starts `planckd`, trades through it with `planck-client`,
 watches the feed with `planck-mdtap`, kills the venue with `kill -9`,

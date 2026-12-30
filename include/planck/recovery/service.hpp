@@ -63,6 +63,12 @@ struct ServiceConfig {
     // So is one that has not taken the whole of an answer in this long.
     core::Nanos answer_timeout{10'000'000'000};
 
+    // Which venue this is, and which start of it: the same two the
+    // publisher puts in every datagram. Every SnapshotBegin and
+    // ReplayBegin carries them.
+    wire::VenueId venue{};
+    std::uint64_t epoch = 0;
+
     // Null: the system's monotonic clock, in nanoseconds. Tests set it.
     std::uint64_t (*clock)() noexcept = nullptr;
 };
@@ -221,6 +227,8 @@ private:
     std::uint32_t max_connections_ = 0;
     std::uint32_t max_per_address_ = 0;
     std::uint32_t max_replay_messages_ = 0;
+    wire::VenueId venue_{};
+    std::uint64_t epoch_ = 0;
     std::uint32_t send_buffer_bytes_ = 0;
     std::uint64_t requests_per_second_ = 0;
     std::uint64_t snapshot_interval_ns_ = 0;

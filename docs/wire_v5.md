@@ -193,8 +193,8 @@ venue says: a client, a feed subscriber, a standby, and the programs in
 
 | Step | Where | What | State |
 |-----:|-------|------|-------|
-| V1 | planck | `VenueId` in the wire types and both codecs, the feed header, login and recovery messages, version 5 fixtures, `planck-wire` 0.5.0 | done. Both codecs speak version 5 with the epoch beside the identity, against the same fixtures. Every identity and epoch the venue sends is still zero. |
-| V2 | planck | The gateway, publisher, recovery service and the programs in `apps/` fill in and check the identity and the epoch, twins included. `planckd` goes on printing, in its startup identity line, the epoch it will put on the wire. faraday runs its drills against this step alone: it needs `planckd`, `planck-state-audit` and `planck-replay`, and does not wait for V4 | next |
+| V1 | planck | `VenueId` in the wire types and both codecs, the feed header, login and recovery messages, version 5 fixtures, `planck-wire` 0.5.0 | done. Both codecs speak version 5 with the epoch beside the identity, against the same fixtures. |
+| V2 | planck | The gateway, publisher, recovery service and the programs in `apps/` fill in and check the identity and the epoch, twins included. `planckd` goes on printing, in its startup identity line, the epoch it will put on the wire. faraday runs its drills against this step alone: it needs `planckd`, `planck-state-audit` and `planck-replay`, and does not wait for V4 | V2a done: the venue fills. The gateway names the venue in every `LoginAccepted`, the publisher in every datagram with the epoch beside it, and the recovery service at the head of every snapshot and replay. `planckd` takes all of it from one place, so the epoch in its startup line is the epoch on all three, and an unmanaged venue names one start on all three as well. `wire_identity_smoke.py` reads it off raw sockets. V2b, the checks, is next. |
 | V3 | planck | Replication link version 2, the standby keeps the identity, `--identity` with `--replicate`, the generation committed before any port opens | |
 | V4 | maxwell, pauli, faraday | The consumers move to version 5 and follow the rules above | |
 

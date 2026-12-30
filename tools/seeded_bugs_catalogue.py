@@ -1383,4 +1383,62 @@ BUGS = [
      "file": "apps/planckd.cpp", "tests": "standby_wait_smoke",
      "find": "                    x.sender.alone() ? 1 : 0,",
      "replace": "                    0,"},
+
+    # ---- F-48: a shard told to stop finishes its last command first ----
+    # planckd's own call is not here: nothing can yet stop the daemon with
+    # a consumer behind, so nothing would notice (W-138).
+    {"label": "stop: run() leaves with its last command still staged", "file": SHARD,
+     "tests": "Shard|JournalThreads",
+     "find": "    static_cast<void>(wind_down(kDefaultWindDown));",
+     "replace": "    static_cast<void>(kDefaultWindDown);"},
+    {"label": "stop: a shard winding down tries once and leaves", "file": SHARD,
+     "tests": "Shard|JournalThreads",
+     "find": "        if (finished || told_to_give_up() || sys::monotonic_now().raw() >= deadline) {",
+     "replace": "        if (finished || told_to_give_up() || sys::monotonic_now().raw() >= deadline ||\n"
+                "            spins == 0) {"},
+    {"label": "stop: a shard winding down ignores being told to give up", "file": SHARD,
+     "tests": "ShardTest.AShardToldToGiveUp",
+     "find": "        if (finished || told_to_give_up() || sys::monotonic_now().raw() >= deadline) {",
+     "replace": "        if (finished || sys::monotonic_now().raw() >= deadline) {"},
+
+    # ---- wire v5, step V2a: the venue says which venue it is ----
+    {"label": "v5: a login is not told which venue answered", "file": GATEWAY,
+     "tests": "Gateway|wire_identity_smoke",
+     "find": "    accepted.venue = venue_;",
+     "replace": "    accepted.venue = wire::VenueId{};"},
+    {"label": "v5: feed datagrams do not name the venue", "file": "src/feed/publisher.cpp",
+     "tests": "Feed|wire_identity_smoke",
+     "find": "                                    .venue = venue_,",
+     "replace": "                                    .venue = wire::VenueId{},"},
+    {"label": "v5: feed datagrams do not name the start", "file": "src/feed/publisher.cpp",
+     "tests": "Feed|wire_identity_smoke",
+     "find": "                                    .epoch = epoch_};",
+     "replace": "                                    .epoch = 0};"},
+    {"label": "v5: a snapshot does not name the venue or the start",
+     "file": "src/recovery/service.cpp", "tests": "Recovery|wire_identity_smoke",
+     "find": "        begin.venue = venue_;\n        begin.epoch = epoch_;\n",
+     "replace": ""},
+    {"label": "v5: a replay does not name the venue or the start",
+     "file": "src/recovery/service.cpp", "tests": "Recovery",
+     "find": "    begin.count = count;\n    begin.venue = venue_;\n    begin.epoch = epoch_;\n",
+     "replace": "    begin.count = count;\n"},
+    {"label": "v5: planckd gives its gateway no venue", "file": "apps/planckd.cpp",
+     "tests": "wire_identity_smoke",
+     "find": "    config.venue = options.venue;\n    config.listen = options.listen;",
+     "replace": "    config.listen = options.listen;"},
+    {"label": "v5: planckd gives its publisher no identity", "file": "apps/planckd.cpp",
+     "tests": "wire_identity_smoke",
+     "find": "    config.retransmit_listen = options.retransmit;\n    config.venue = options.venue;\n"
+             "    config.epoch = options.identity_epoch;\n",
+     "replace": "    config.retransmit_listen = options.retransmit;\n"},
+    {"label": "v5: planckd gives its recovery service no identity", "file": "apps/planckd.cpp",
+     "tests": "wire_identity_smoke",
+     "find": "    config.listen = options.recovery;\n    config.venue = options.venue;\n"
+             "    config.epoch = options.identity_epoch;\n",
+     "replace": "    config.listen = options.recovery;\n"},
+    {"label": "v5: an unmanaged venue names a different start on each surface",
+     "file": "apps/planckd.cpp", "tests": "wire_identity_smoke",
+     "find": "    if (options.identity_epoch == 0) {\n        options.identity_epoch = sys::wall",
+     "replace": "    if (options.identity_epoch == 0 && options.journaling()) {\n"
+                "        options.identity_epoch = sys::wall"},
 ]

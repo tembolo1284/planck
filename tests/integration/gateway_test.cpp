@@ -1090,6 +1090,35 @@ protected:
     }
 };
 
+// Wire version 5: whoever logs in is told which venue answered, and which
+// start of it. The epoch was there before. The venue is new.
+TEST_F(GatewayRecovery, LoginSaysWhichVenueAnswered) {
+    // A gateway that was given no identity is an unmanaged venue.
+    EXPECT_FALSE(gateway_->venue().managed());
+    {
+        auto alice = client();
+        const wire::LoginAccepted accepted = alice->resume(1, 0, 0);
+        EXPECT_EQ(accepted.venue, wire::VenueId{});
+        EXPECT_EQ(accepted.epoch, kEpoch);
+    }
+
+    const wire::VenueId venue{.history_high = 0x1122'3344'5566'7788,
+                              .history_low = 0x99AA'BBCC'DDEE'FF01,
+                              .generation = 3};
+    GatewayConfig config = holding();
+    config.venue = venue;
+    start(config);
+    EXPECT_EQ(gateway_->venue(), venue);
+    auto bob = client();
+    const wire::LoginAccepted accepted = bob->resume(2, 0, 0);
+    EXPECT_EQ(accepted.venue, venue);
+    EXPECT_EQ(accepted.epoch, kEpoch);
+
+    // Every login, not only the first.
+    auto carol = client();
+    EXPECT_EQ(carol->resume(3, 0, 0).venue, venue);
+}
+
 TEST_F(GatewayRecovery, LoginSaysWhereTheNumbersStand) {
     EXPECT_EQ(gateway_->epoch(), kEpoch);
     auto alice = client();

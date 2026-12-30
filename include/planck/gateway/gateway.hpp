@@ -72,6 +72,9 @@ struct GatewayConfig {
     // across two runs, and this is how a client can tell. Zero: the time
     // now, which is what a venue wants. Tests set it.
     std::uint64_t epoch = 0;
+    // Which venue this is: the history and generation in venue.identity.
+    // Every LoginAccepted carries it. All zero for an unmanaged venue.
+    wire::VenueId venue{};
     // The highest client order id each session has used, by session id:
     // empty, or one for every id from 0 to kMaxSessionId. A venue that has
     // rebuilt itself from a journal passes what it found there, so that an
@@ -239,6 +242,8 @@ public:
     [[nodiscard]] std::uint32_t active_sessions() const noexcept { return active_; }
     [[nodiscard]] const GatewayStats& stats() const noexcept { return stats_; }
     [[nodiscard]] std::uint64_t epoch() const noexcept { return epoch_; }
+    // The venue every LoginAccepted names.
+    [[nodiscard]] wire::VenueId venue() const noexcept { return venue_; }
 
 private:
     struct Connection {
@@ -366,6 +371,7 @@ private:
     std::size_t behind_count_ = 0;
     bool hold_until_durable_ = false;
     std::uint64_t epoch_ = 0;
+    wire::VenueId venue_{};
     // Reports held per session, sessions that can have any, how many do,
     // and the room itself: one block of retain_reports_ reports for each.
     std::uint32_t retain_reports_ = 0;

@@ -157,6 +157,7 @@ Status Gateway::init(const GatewayConfig& config) noexcept {
     retain_sessions_ = config.retain_sessions;
     // Never zero, which a client sends to mean "no earlier connection".
     epoch_ = (config.epoch != 0) ? config.epoch : (sys::wall_now().raw() | 1U);
+    venue_ = config.venue;
     rebuild(config.replayed);
 
     if (const Status status = poller_.init(); !ok(status)) {
@@ -466,6 +467,7 @@ void Gateway::on_login(Connection& connection, const wire::LoginRequest& request
         }
     }
     accepted.epoch = epoch_;
+    accepted.venue = venue_;
     accepted.next_report = start;
     accepted.live_from = live;
     accepted.last_client_order_id = last_order_id_[connection.session.raw()];

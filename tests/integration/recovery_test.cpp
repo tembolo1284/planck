@@ -267,6 +267,8 @@ TEST_F(RecoveryTest, AStreamThatHasSaidNothingHasAnEmptySnapshot) {
     EXPECT_EQ(begin.stream_id, kStream);
     EXPECT_EQ(begin.last_sequence, 0U);
     EXPECT_EQ(begin.orders, 0U);
+    EXPECT_EQ(begin.venue, wire::VenueId{}) << "a service given no identity names none";
+    EXPECT_EQ(begin.epoch, 0U);
     const auto end = read_message<wire::SnapshotEnd>(client);
     EXPECT_EQ(end.stream_id, kStream);
     EXPECT_EQ(end.last_sequence, 0U);
@@ -297,6 +299,54 @@ TEST_F(RecoveryTest, ASnapshotIsTheBooksAsTheFeedLeftThem) {
     EXPECT_EQ(first.qty, 5U) << "what is still open";
     EXPECT_EQ(service_->stats().snapshots_made, 1U);
     EXPECT_EQ(service_->stats().messages, 5U);
+}
+
+// Wire version 5: a snapshot and a replay both begin by naming the venue
+// whose feed they stand in for, and which start of it.
+TEST_F(RecoveryTest, EveryAnswerNamesTheVenueAndItsStart) {
+    const wire::VenueId venue{.history_high = 0x2122'2324'2526'2728,
+                              .history_low = 0x3132'3334'3536'3738,
+                              .generation = 4};
+    const std::uint64_t epoch = 0x0BAD'5EED'0000'0007;
+    ServiceConfig config;
+    config.venue = venue;
+    config.epoch = epoch;
+    start(config);
+    add(1);
+    add(2, 1001, 9);
+    settle();
+
+    // The books are the image's. Only the two names are the service's.
+    wire::SnapshotBegin expected_begin;
+    Bytes expected = expected_snapshot(2);
+    ASSERT_EQ(wire::decode(expected, expected_begin), Status::Ok);
+    expected_begin.venue = venue;
+    expected_begin.epoch = epoch;
+    std::memcpy(expected.data(), &expected_begin, sizeof(expected_begin));
+
+    net::Socket client = connect();
+    ask_snapshot(client);
+    const Bytes snapshot = read_snapshot(client);
+    EXPECT_EQ(snapshot, expected);
+    wire::SnapshotBegin begin;
+    ASSERT_EQ(wire::decode(snapshot, begin), Status::Ok);
+    EXPECT_EQ(begin.venue, venue);
+    EXPECT_EQ(begin.epoch, epoch);
+    EXPECT_EQ(begin.orders, 2U);
+
+    // Asked again at once, the service sends the snapshot it has already
+    // made. That one is named as well.
+    ask_snapshot(client);
+    EXPECT_EQ(read_snapshot(client), expected);
+    EXPECT_EQ(service_->stats().snapshots_made, 1U);
+
+    ask_replay(client, 1, 2);
+    const auto replay = read_message<wire::ReplayBegin>(client);
+    EXPECT_EQ(replay.venue, venue);
+    EXPECT_EQ(replay.epoch, epoch);
+    ASSERT_EQ(replay.count, 2U);
+    EXPECT_EQ(read(client, fed_[0].size()), fed_[0]);
+    EXPECT_EQ(read(client, fed_[1].size()), fed_[1]);
 }
 
 TEST_F(RecoveryTest, AReplayIsTheMessagesAsTheyWerePublished) {

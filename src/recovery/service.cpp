@@ -123,6 +123,8 @@ Status Service::init(const ServiceConfig& config) noexcept {
     max_connections_ = config.max_connections;
     max_per_address_ = config.max_per_address;
     max_replay_messages_ = config.max_replay_messages;
+    venue_ = config.venue;
+    epoch_ = config.epoch;
     send_buffer_bytes_ = config.send_buffer_bytes;
     requests_per_second_ = config.requests_per_second;
     snapshot_interval_ns_ = config.snapshot_interval.raw();
@@ -431,6 +433,12 @@ void Service::snapshot(Connection& connection, const wire::SnapshotRequest& requ
         }
         stream->snapshot_bytes = stream->image.snapshot(stream->stream_id, stream->snapshot);
         PLANCK_ASSERT(stream->snapshot_bytes != 0);
+        // The image knows the books and not whose they are. Say so here.
+        wire::SnapshotBegin begin;
+        std::memcpy(&begin, stream->snapshot.data(), sizeof(begin));
+        begin.venue = venue_;
+        begin.epoch = epoch_;
+        std::memcpy(stream->snapshot.data(), &begin, sizeof(begin));
         stream->snapshot_made_ns = now;
         stream->snapshot_valid = true;
         ++stats_.snapshots_made;
@@ -474,6 +482,8 @@ void Service::replay(Connection& connection, const wire::ReplayRequest& request)
     begin.stream_id = stream->stream_id;
     begin.first_sequence = request.first_sequence;
     begin.count = count;
+    begin.venue = venue_;
+    begin.epoch = epoch_;
     std::memcpy(connection.tx.data(), &begin, sizeof(begin));
     connection.tx_length = sizeof(begin);
     connection.stream = stream;

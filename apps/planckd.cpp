@@ -137,7 +137,14 @@ struct Options {
     // Empty means no journal.
     std::string_view journal{};
     journal::IdentityMode identity_mode = journal::IdentityMode::Legacy;
+    // The name of this start, on every surface: the gateway gives it at
+    // login, the publisher puts it in every datagram and the recovery
+    // service at the head of every answer. A managed venue's comes from
+    // its identity. An unmanaged one makes one up before any thread starts.
     std::uint64_t identity_epoch = 0;
+    // The history and generation in venue.identity, for the same three.
+    // All zero for an unmanaged venue.
+    planck::wire::VenueId venue{};
     std::string_view instruments{};
     const planck::instrument::Catalog* catalog = nullptr;
     static constexpr std::uint32_t kNotGiven = 0xFFFF'FFFF;
@@ -566,6 +573,7 @@ void gateway_main(Venue& venue, const Options& options) noexcept {
     GatewayRuntime& runtime = venue.gateway;
     gateway::GatewayConfig config;
     config.epoch = options.identity_epoch;
+    config.venue = options.venue;
     config.listen = options.listen;
     config.credentials = options.restricted() ? &venue.credentials : nullptr;
     config.heartbeat_interval_ms = options.heartbeat_ms;
@@ -624,6 +632,8 @@ void publisher_main(Venue& venue, const Options& options) noexcept {
     config.destinations =
         std::span<const net::Endpoint>{venue.destinations.data(), options.shards};
     config.retransmit_listen = options.retransmit;
+    config.venue = options.venue;
+    config.epoch = options.identity_epoch;
     if (options.recovering()) {
         config.tee = std::span<feed::Tee* const>{venue.tees.data(), options.shards};
     }
@@ -656,6 +666,8 @@ void recovery_main(Venue& venue, const Options& options) noexcept {
     config.streams =
         std::span<const planck::recovery::StreamConfig>{streams.data(), options.shards};
     config.listen = options.recovery;
+    config.venue = options.venue;
+    config.epoch = options.identity_epoch;
     Status status = runtime.service.init(config);
     if (ok(status)) {
         status = runtime.service.local_endpoint(runtime.endpoint);
@@ -1629,7 +1641,19 @@ int run(Options options) noexcept {
                                 options.shards, identity)) {
             return 1;
         }
-        options.identity_epoch = identity.identity().epoch;
+        const journal::RunIdentity run = identity.identity();
+        options.identity_epoch = run.epoch;
+        if (run.history.valid()) {
+            options.venue = planck::wire::VenueId{.history_high = run.history.high,
+                                                  .history_low = run.history.low,
+                                                  .generation = run.generation};
+        }
+    }
+    // An unmanaged venue has no identity to take an epoch from. It still
+    // names its start, with one number for all three surfaces. Never zero,
+    // which a client sends to mean "no earlier connection".
+    if (options.identity_epoch == 0) {
+        options.identity_epoch = sys::wall_now().raw() | 1U;
     }
 
     // Too big for the stack, and it must never move.

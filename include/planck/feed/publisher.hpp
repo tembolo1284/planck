@@ -50,6 +50,13 @@ struct PublisherConfig {
     // A quiet stream sends a heartbeat this often, so subscribers can tell
     // "nothing happened" from "I lost the feed".
     core::Nanos heartbeat_interval{1'000'000'000};
+
+    // Which venue this is, and which start of it. Every datagram carries
+    // both: data, heartbeats and retransmissions alike. The epoch is the
+    // one the gateway gives at login. All zero for an unmanaged venue
+    // that names no start.
+    wire::VenueId venue{};
+    std::uint64_t epoch = 0;
     std::uint8_t multicast_ttl = 1;
 
     // Publish nothing a shard did until the command that caused it is
@@ -184,6 +191,8 @@ private:
     bool hold_until_durable_ = false;
     std::uint64_t heartbeat_ticks_ = 0;
     engine::IdlePolicy idle_ = engine::IdlePolicy::Spin;
+    wire::VenueId venue_{};
+    std::uint64_t epoch_ = 0;
     PublisherStats stats_{};
     sys::TscClock clock_{};
     mem::Arena arena_{};

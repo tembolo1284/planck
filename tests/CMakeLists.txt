@@ -168,6 +168,18 @@ if(TARGET planckd)
                      $<TARGET_FILE_DIR:planckd>)
     set_tests_properties(venue_identity_smoke PROPERTIES LABELS e2e TIMEOUT 90)
 
+    # Wire version 5: the identity planckd prints is the one on the feed, at
+    # login and at the head of a snapshot. Read off raw sockets by a script
+    # that shares no code with planck.
+    find_package(Python3 QUIET COMPONENTS Interpreter)
+    if(Python3_FOUND)
+        add_test(NAME wire_identity_smoke
+                 COMMAND ${Python3_EXECUTABLE} -IB
+                         ${CMAKE_CURRENT_SOURCE_DIR}/e2e/wire_identity_smoke.py
+                         $<TARGET_FILE_DIR:planckd>)
+        set_tests_properties(wire_identity_smoke PROPERTIES LABELS e2e TIMEOUT 120)
+    endif()
+
     add_test(
         NAME instrument_smoke
         COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/e2e/instrument_smoke.sh
