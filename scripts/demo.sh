@@ -49,7 +49,7 @@ base=$((4000 + ($$ % 2000) * 4))
 pids+=($!)
 wait_for "$work/venue" "^ready$"
 
-"$bin/planck-mdtap" --stream 0 --listen "127.0.0.1:$((base + 1))" --count 6 > "$work/tap" 2>&1 &
+"$bin/planck-mdtap" --allow-unmanaged --stream 0 --listen "127.0.0.1:$((base + 1))" --count 6 > "$work/tap" 2>&1 &
 pids+=($!)
 wait_for "$work/tap" "^listening"
 

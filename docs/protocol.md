@@ -17,8 +17,7 @@ and offset given here.
   epoch that still names its start. The venue checks what a client says it
   expects when it logs in: "Which venue" below. A feed subscriber checks
   what the venue says: "Which venue a subscriber believes" below.
-  `feed::Receiver` does. `planck-mdtap` is built on it and has no options
-  for it yet, and `planck-client` does not check yet.
+  `planck-mdtap` does. `planck-client` does not yet.
 - Every integer is little-endian. There is no padding inside a message.
 - Reserved bytes must be zero when sent. The venue rejects a client message
   whose reserved bytes are not zero.

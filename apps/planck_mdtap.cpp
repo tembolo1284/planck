@@ -48,7 +48,19 @@ constexpr char kUsage[] =
     "                             and exit, without listening:\n"
     "  --snapshot                 print the stream's books as they stand\n"
     "  --replay-from N            print messages N onward, --count of them (1000)\n"
-    "  --quiet                    print one summary line a second, not every message\n";
+    "  --quiet                    print one summary line a second, not every message\n"
+    "\n"
+    "Which venue to believe. Without these it is the first venue heard that has\n"
+    "an identity, and from then on no other:\n"
+    "  --history HEX              only the venue of this history: the 32 hex digits\n"
+    "                             planckd prints in its identity line\n"
+    "  --generation N             the highest generation of it seen so far. An\n"
+    "                             earlier one is a venue that was replaced.\n"
+    "  --epoch N                  the epoch of that generation. The same generation\n"
+    "                             under another is a second venue started from a\n"
+    "                             copy of the first one's files.\n"
+    "  --allow-unmanaged          listen to a venue started without --identity\n"
+    "On the way out the tap prints all three as it leaves them, to be given back.\n";
 
 struct Tap {
     std::uint64_t messages = 0;
@@ -148,15 +160,109 @@ struct Tap {
     }
 };
 
+// Everything refused for the venue that sent it.
+[[nodiscard]] std::uint64_t other_venues(const feed::ReceiverStats& stats) noexcept {
+    return stats.wrong_venue + stats.stale_venue + stats.twin_venue + stats.unmanaged_venue;
+}
+
 void print_summary(const Tap& tap, const feed::ReceiverStats& stats) noexcept {
     const auto u64 = [](std::uint64_t v) { return static_cast<unsigned long long>(v); };
     std::printf("summary messages=%llu adds=%llu trades=%llu deletes=%llu traded_qty=%llu "
                 "datagrams=%llu gaps=%llu requests=%llu lost=%llu stale_periods=%llu "
-                "snapshots=%llu replayed=%llu\n",
+                "snapshots=%llu replayed=%llu venue_restarts=%llu other_venues=%llu\n",
                 u64(tap.messages), u64(tap.adds), u64(tap.trades), u64(tap.deletes),
                 u64(tap.traded_qty), u64(stats.datagrams), u64(stats.gaps), u64(stats.requests),
                 u64(stats.lost), u64(stats.stale_periods), u64(stats.snapshots),
-                u64(stats.replayed));
+                u64(stats.replayed), u64(stats.venue_restarts), u64(other_venues(stats)));
+}
+
+// ---- which venue is on the stream ----
+
+// What has been said so far about the venue followed and about any other.
+struct VenueTold {
+    feed::ReceiverStats refused{};
+    std::uint64_t restarts = 0;
+    std::uint64_t quiet_until_ns = 0;
+    bool following = false;
+};
+
+// Say which venue the tap has begun to follow, and when it starts again.
+void report_venue(const feed::Receiver& receiver, bool has_service, VenueTold& told) noexcept {
+    const wire::Following& follows = receiver.following();
+    if (follows.started && !told.following) {
+        told.following = true;
+        std::printf("following %s\n", apps::format_venue(follows.venue, follows.epoch).c_str());
+    }
+    const std::uint64_t restarts = receiver.stats().venue_restarts;
+    if (restarts != told.restarts) {
+        told.restarts = restarts;
+        std::printf("RESTARTED: the venue started again, %s. Its stream begins again from 1%s\n",
+                    apps::format_venue(follows.venue, follows.epoch).c_str(),
+                    has_service ? "" : ", and books built from what came before are wrong");
+    }
+}
+
+// Another venue on the stream is refused, and the person watching must be
+// told: at once the first time, then no more often than every ten seconds,
+// and once more on the way out (`last`) so that nothing counted goes unsaid.
+void warn_of_other_venues(const feed::Receiver& receiver, VenueTold& told, bool last) noexcept {
+    constexpr std::uint64_t kQuietNs = 10'000'000'000;
+    const auto u64 = [](std::uint64_t v) { return static_cast<unsigned long long>(v); };
+    const feed::ReceiverStats& stats = receiver.stats();
+    if (other_venues(stats) == other_venues(told.refused)) {
+        return;
+    }
+    const std::uint64_t now = sys::monotonic_now().raw();
+    if (now < told.quiet_until_ns && !last) {
+        return;
+    }
+    const wire::Following& follows = receiver.following();
+    if (stats.unmanaged_venue != told.refused.unmanaged_venue) {
+        std::fprintf(stderr,
+                     "planck-mdtap: WARNING: a venue with no identity is on this stream and is "
+                     "not listened to. Give --allow-unmanaged to listen to one. Refused: %llu\n",
+                     u64(stats.unmanaged_venue));
+    }
+    if (stats.wrong_venue != told.refused.wrong_venue) {
+        std::fprintf(stderr,
+                     "planck-mdtap: WARNING: a venue that is not the history followed is on "
+                     "this stream and is not listened to. Refused: %llu\n",
+                     u64(stats.wrong_venue));
+    }
+    if (stats.stale_venue != told.refused.stale_venue) {
+        std::fprintf(stderr,
+                     "planck-mdtap: WARNING: an earlier generation of this history is still "
+                     "sending. This tap follows generation %llu. The earlier venue has been "
+                     "replaced and must be stopped. Refused: %llu\n",
+                     u64(follows.venue.generation), u64(stats.stale_venue));
+    }
+    if (stats.twin_venue != told.refused.twin_venue) {
+        std::fprintf(stderr,
+                     "planck-mdtap: WARNING: a second venue is sending as generation %llu of "
+                     "this history under another epoch. Two venues were started from one copy "
+                     "of the files. This tap stays with epoch %llu. Refused: %llu\n",
+                     u64(follows.venue.generation), u64(follows.epoch), u64(stats.twin_venue));
+    }
+    told.refused = stats;
+    told.quiet_until_ns = now + kQuietNs;
+}
+
+// The head of a snapshot or a replay says which venue made it. True if that
+// is one the options allow. Otherwise says why not.
+[[nodiscard]] bool believed(const wire::Following& follows, const wire::VenueId& venue,
+                            std::uint64_t epoch) noexcept {
+    const wire::Verdict verdict = follows.judge(venue, epoch);
+    if (!wire::accepted(verdict)) {
+        const std::string_view why = apps::why_refused(verdict);
+        std::printf("refused: the recovery service answered with %s: %.*s\n",
+                    apps::format_venue(venue, epoch).c_str(), static_cast<int>(why.size()),
+                    why.data());
+        return false;
+    }
+    if (venue.managed()) {
+        std::printf("venue %s\n", apps::format_venue(venue, epoch).c_str());
+    }
+    return true;
 }
 
 // ---- asking the recovery service ----
@@ -236,7 +342,8 @@ struct Answer {
     return 1;
 }
 
-[[nodiscard]] int print_snapshot(net::Socket& socket, std::uint16_t stream) noexcept {
+[[nodiscard]] int print_snapshot(net::Socket& socket, std::uint16_t stream,
+                                 const wire::Following& follows) noexcept {
     const auto u64 = [](std::uint64_t v) { return static_cast<unsigned long long>(v); };
     wire::SnapshotRequest request;
     request.stream_id = stream;
@@ -249,6 +356,9 @@ struct Answer {
     }
     wire::SnapshotBegin begin;
     static_cast<void>(wire::decode(first.span(), begin));
+    if (!believed(follows, begin.venue, begin.epoch)) {
+        return 1;
+    }
     std::printf("snapshot stream=%u last_sequence=%llu orders=%u\n", begin.stream_id,
                 u64(begin.last_sequence), begin.orders);
     for (std::uint32_t i = 0; i < begin.orders; ++i) {
@@ -274,7 +384,8 @@ struct Answer {
 }
 
 [[nodiscard]] int print_replay(net::Socket& socket, std::uint16_t stream, std::uint64_t first,
-                               std::uint32_t count, Tap& tap) noexcept {
+                               std::uint32_t count, Tap& tap,
+                               const wire::Following& follows) noexcept {
     wire::ReplayRequest request;
     request.stream_id = stream;
     request.first_sequence = first;
@@ -288,6 +399,9 @@ struct Answer {
     }
     wire::ReplayBegin begin;
     static_cast<void>(wire::decode(head.span(), begin));
+    if (!believed(follows, begin.venue, begin.epoch)) {
+        return 1;
+    }
     std::printf("replay stream=%u first_sequence=%llu count=%u\n", begin.stream_id,
                 static_cast<unsigned long long>(begin.first_sequence), begin.count);
     for (std::uint32_t i = 0; i < begin.count; ++i) {
@@ -318,6 +432,8 @@ int main(int argc, char** argv) {
     net::Endpoint retransmit{};
     net::Endpoint recovery{};
     std::uint64_t replay_from = 0;
+    std::uint64_t epoch = 0;
+    wire::Following follows;
     Tap tap;
     tap.quiet = args.flag("--quiet");
     const bool from_start = args.flag("--from-start");
@@ -326,9 +442,17 @@ int main(int argc, char** argv) {
         !args.endpoint("--listen", listen) || !args.endpoint("--retransmit", retransmit) ||
         !args.endpoint("--recovery", recovery) ||
         !args.number<std::uint64_t>("--replay-from", replay_from, 1, UINT64_MAX) ||
-        !args.number<std::uint64_t>("--count", count, 1, UINT64_MAX) || !args.finish()) {
+        !args.number<std::uint64_t>("--count", count, 1, UINT64_MAX) ||
+        !args.number<std::uint64_t>("--epoch", epoch, 1, UINT64_MAX) ||
+        !apps::venue_options(args, follows) || !args.finish()) {
         return 2;
     }
+    if (epoch != 0 && follows.venue.generation == 0) {
+        std::fprintf(stderr, "--epoch: needs --generation, which is the start it is the epoch "
+                             "of\n");
+        return 2;
+    }
+    follows.epoch = epoch;
     if (snapshot || replay_from != 0) {
         if (recovery.port == 0) {
             std::fprintf(stderr, "--snapshot and --replay-from: need --recovery, which is "
@@ -343,13 +467,13 @@ int main(int argc, char** argv) {
                          static_cast<int>(reason.size()), reason.data());
             return 1;
         }
-        int result = snapshot ? print_snapshot(socket, stream) : 0;
+        int result = snapshot ? print_snapshot(socket, stream, follows) : 0;
         if (result == 0 && replay_from != 0) {
             const std::uint64_t wanted = (count == 0) ? 1000 : count;
             result = print_replay(socket, stream, replay_from,
                                   static_cast<std::uint32_t>(std::min<std::uint64_t>(
                                       wanted, UINT32_MAX)),
-                                  tap);
+                                  tap, follows);
         }
         return result;
     }
@@ -369,10 +493,7 @@ int main(int argc, char** argv) {
     config.retransmit_server = retransmit;
     config.recovery_server = recovery;
     config.from_start = from_start;
-    // Wire version 5: the receiver follows one venue and refuses the rest.
-    // Until this program has options to say which, it goes on listening to
-    // a venue with no identity, as it always has.
-    config.follows.allow_unmanaged = true;
+    config.follows = follows;
     // Static: the receive path keeps a datagram-sized buffer on the stack
     // already, and there is only ever one of these.
     static feed::Receiver receiver;
@@ -398,6 +519,7 @@ int main(int argc, char** argv) {
     std::uint64_t reported = 0;
     std::uint64_t lost_reported = 0;
     bool stale_reported = false;
+    VenueTold told;
 
     while (!stop.load(std::memory_order_relaxed) && (count == 0 || tap.messages < count)) {
         if (receiver.poll(tap) == 0) {
@@ -405,6 +527,8 @@ int main(int argc, char** argv) {
             // it sleeps instead of spinning.
             static_cast<void>(::nanosleep(&nap, nullptr));
         }
+        report_venue(receiver, recovery.port != 0, told);
+        warn_of_other_venues(receiver, told, false);
         if (receiver.stale() != stale_reported && recovery.port != 0) {
             stale_reported = receiver.stale();
             if (stale_reported) {
@@ -434,6 +558,19 @@ int main(int argc, char** argv) {
             }
         }
     }
+    warn_of_other_venues(receiver, told, true);
     print_summary(tap, receiver.stats());
+    const wire::Following& left = receiver.following();
+    if (left.started && left.venue.managed()) {
+        // In the words of the options, so that the line can be given back.
+        std::printf("left at --history %016llx%016llx --generation %llu",
+                    static_cast<unsigned long long>(left.venue.history_high),
+                    static_cast<unsigned long long>(left.venue.history_low),
+                    static_cast<unsigned long long>(left.venue.generation));
+        if (left.epoch != 0) {
+            std::printf(" --epoch %llu", static_cast<unsigned long long>(left.epoch));
+        }
+        std::printf("\n");
+    }
     return 0;
 }

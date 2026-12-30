@@ -113,7 +113,7 @@ printf 'buy 1 4 1000\nsell 2 5 500\n' |
 wait_for maker.log '^executed .* qty=4 price=1000 leaves=6 maker '
 
 # What the feed carried, to compare with what the promoted venue publishes.
-timeout 20 "$bin/planck-mdtap" --stream 1 --listen "127.0.0.1:$feed_port" \
+timeout 20 "$bin/planck-mdtap" --allow-unmanaged --stream 1 --listen "127.0.0.1:$feed_port" \
     --retransmit "127.0.0.1:$retransmit_port" --from-start --count 2 \
     > "$work/before.log" 2>&1 || fail "could not read the primary's feed"
 
@@ -165,7 +165,7 @@ expect venue2.log '^shard 1 replayed [1-9][0-9]* commands$' \
 expect venue2.log '^replication: none\. ' "a venue nobody may follow does not say so"
 
 # It publishes what the first venue published, message for message.
-timeout 20 "$bin/planck-mdtap" --stream 1 --listen "127.0.0.1:$feed_port" \
+timeout 20 "$bin/planck-mdtap" --allow-unmanaged --stream 1 --listen "127.0.0.1:$feed_port" \
     --retransmit "127.0.0.1:$retransmit_port" --from-start --count 2 \
     > "$work/after.log" 2>&1 || fail "could not read the promoted venue's feed"
 for line in 1 2; do

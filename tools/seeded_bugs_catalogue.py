@@ -28,6 +28,7 @@ SHARD = "src/engine/shard.cpp"
 SHARD_HEADER = "include/planck/engine/shard.hpp"
 FOLLOWING = "include/planck/wire/following.hpp"
 RECEIVER = "src/feed/receiver.cpp"
+MDTAP = "apps/planck_mdtap.cpp"
 SUPPORT = "apps/support.cpp"
 CLOSE_TESTS = "Shard|Flows|Seeds|Journal|apps_smoke"
 
@@ -1581,6 +1582,36 @@ BUGS = [
      "file": RECEIVER, "tests": "Feed",
      "find": "        begin_again();\n        return false;\n    }\n    return true;",
      "replace": "        return true;\n    }\n    return true;"},
+    {"label": "subscriber: mdtap prints a snapshot whoever made it", "file": MDTAP,
+     "tests": "feed_following_smoke",
+     "find": "    if (!believed(follows, begin.venue, begin.epoch)) {\n        return 1;\n    }\n"
+             "    std::printf(\"snapshot stream=",
+     "replace": "    static_cast<void>(follows);\n    std::printf(\"snapshot stream="},
+    {"label": "subscriber: mdtap prints a replay whoever kept it", "file": MDTAP,
+     "tests": "feed_following_smoke",
+     "find": "    if (!believed(follows, begin.venue, begin.epoch)) {\n        return 1;\n    }\n"
+             "    std::printf(\"replay stream=",
+     "replace": "    static_cast<void>(follows);\n    std::printf(\"replay stream="},
+    {"label": "subscriber: mdtap forgets which venue it was told to believe", "file": MDTAP,
+     "tests": "feed_following_smoke",
+     "find": "    config.follows = follows;\n",
+     "replace": ""},
+    {"label": "subscriber: mdtap does not warn of a twin", "file": MDTAP,
+     "tests": "feed_following_smoke",
+     "find": "    if (stats.twin_venue != told.refused.twin_venue) {",
+     "replace": "    if (stats.twin_venue > told.refused.twin_venue + 100) {"},
+    {"label": "subscriber: mdtap does not warn of the venue that was replaced", "file": MDTAP,
+     "tests": "feed_following_smoke",
+     "find": "    if (stats.stale_venue != told.refused.stale_venue) {",
+     "replace": "    if (stats.stale_venue > told.refused.stale_venue + 100) {"},
+    {"label": "subscriber: mdtap does not say that the venue started again", "file": MDTAP,
+     "tests": "feed_following_smoke",
+     "find": "    if (restarts != told.restarts) {",
+     "replace": "    if (restarts > told.restarts + 100) {"},
+    {"label": "subscriber: mdtap leaves without saying what it was held back from saying",
+     "file": MDTAP, "tests": "feed_following_smoke",
+     "find": "    warn_of_other_venues(receiver, told, true);",
+     "replace": "    warn_of_other_venues(receiver, told, false);"},
     {"label": "subscriber: --allow-unmanaged is read and dropped", "file": SUPPORT,
      "tests": "VenueOptions",
      "find": "    follows.allow_unmanaged = allow_unmanaged;\n",

@@ -94,7 +94,7 @@ expect venue.log '^clients: one heard nothing from for 2000 ms is disconnected$'
     "the venue did not take its idle timeout"
 
 # A live subscriber, there from the first message.
-"$bin/planck-mdtap" --stream 1 --listen "127.0.0.1:$feed_port" --count 4 \
+"$bin/planck-mdtap" --allow-unmanaged --stream 1 --listen "127.0.0.1:$feed_port" --count 4 \
     > "$work/tap.log" 2>&1 &
 tap_pid=$!
 wait_for tap.log '^listening for stream 1 '
@@ -136,7 +136,7 @@ expect tap.log '^summary messages=4 .* lost=0 ' "the live subscriber lost messag
 
 # A subscriber that arrives after it all happened replays it from the venue.
 # It learns that it is behind from the stream's next heartbeat.
-timeout 20 "$bin/planck-mdtap" --stream 1 --listen "127.0.0.1:$feed_port" \
+timeout 20 "$bin/planck-mdtap" --allow-unmanaged --stream 1 --listen "127.0.0.1:$feed_port" \
     --retransmit "127.0.0.1:$retransmit_port" --from-start --count 4 \
     > "$work/late.log" 2>&1 || fail "the late subscriber did not finish"
 expect late.log '^1 add symbol=1 sell qty=10 price=1000 ' "the replay is missing message 1"
@@ -146,7 +146,7 @@ expect late.log '^summary messages=4 .* lost=0 ' "the replay lost messages"
 # A subscriber that has lost its place asks the recovery service, over TCP,
 # for the books as they stand and for messages it missed. What is left of
 # the maker's order is all that rests on stream 1.
-timeout 20 "$bin/planck-mdtap" --stream 1 --recovery "127.0.0.1:$recovery_port" \
+timeout 20 "$bin/planck-mdtap" --allow-unmanaged --stream 1 --recovery "127.0.0.1:$recovery_port" \
     --snapshot --replay-from 2 --count 2 > "$work/recover.log" 2>&1 ||
     fail "the recovery service did not answer"
 expect recover.log '^snapshot stream=1 last_sequence=4 orders=1$' "the snapshot is of the wrong moment"
@@ -159,10 +159,10 @@ if grep -q '^4 delete' "$work/recover.log"; then fail "the replay ran past what 
 expect recover.log '^replay end$' "the replay did not end"
 
 # What it cannot give, it refuses, and says why.
-timeout 20 "$bin/planck-mdtap" --stream 1 --recovery "127.0.0.1:$recovery_port" \
+timeout 20 "$bin/planck-mdtap" --allow-unmanaged --stream 1 --recovery "127.0.0.1:$recovery_port" \
     --replay-from 99 > "$work/notyet.log" 2>&1 && fail "a replay of the future was given"
 expect notyet.log '^refused: NotYet$' "a replay of the future got the wrong answer"
-timeout 20 "$bin/planck-mdtap" --stream 7 --recovery "127.0.0.1:$recovery_port" \
+timeout 20 "$bin/planck-mdtap" --allow-unmanaged --stream 7 --recovery "127.0.0.1:$recovery_port" \
     --snapshot > "$work/nostream.log" 2>&1 && fail "a snapshot of no stream was given"
 expect nostream.log '^refused: UnknownStream$' "an unknown stream got the wrong answer"
 "$bin/planck-mdtap" --snapshot > "$work/nowhere.log" 2>&1
@@ -170,7 +170,7 @@ expect nostream.log '^refused: UnknownStream$' "an unknown stream got the wrong 
 
 # A subscriber that joins now, told where the recovery service is, begins
 # with the books and not with whatever message happens to come next.
-"$bin/planck-mdtap" --stream 1 --listen "127.0.0.1:$feed_port" \
+"$bin/planck-mdtap" --allow-unmanaged --stream 1 --listen "127.0.0.1:$feed_port" \
     --recovery "127.0.0.1:$recovery_port" > "$work/joiner.log" 2>&1 &
 joiner_pid=$!
 wait_for joiner.log '^WHOLE: in step with the stream from message 5$'
@@ -183,7 +183,7 @@ expect joiner.log '^resting symbol=1 sell qty=6 price=1000 ' "a late subscriber'
 
 # The taker has gone, so the order it left in symbol 2 is cancelled: stream 0
 # shows it arrive and then go, with nobody having asked.
-timeout 20 "$bin/planck-mdtap" --stream 0 --listen "127.0.0.1:$quiet_feed_port" \
+timeout 20 "$bin/planck-mdtap" --allow-unmanaged --stream 0 --listen "127.0.0.1:$quiet_feed_port" \
     --retransmit "127.0.0.1:$retransmit_port" --from-start --count 2 \
     > "$work/left.log" 2>&1 || fail "the order of a client that left was not cancelled"
 expect left.log '^1 add symbol=2 sell qty=5 price=500 ' "the taker's last order never rested"
@@ -258,7 +258,7 @@ expect venue2.log '^clients: 9 reports from before this start are held again, ' 
 # until the service has caught up (F-47).
 recovered=""
 for _ in $(seq 1 50); do
-    timeout 20 "$bin/planck-mdtap" --stream 1 --recovery "127.0.0.1:$recovery_port" \
+    timeout 20 "$bin/planck-mdtap" --allow-unmanaged --stream 1 --recovery "127.0.0.1:$recovery_port" \
         --snapshot > "$work/recover2.log" 2>&1 || fail "no recovery service after a restart"
     if grep -Eq '^snapshot stream=1 last_sequence=5 orders=0$' "$work/recover2.log"; then
         recovered=yes
@@ -331,7 +331,7 @@ wait_for maker2.log '^executed .* qty=2 price=1000 leaves=0 maker '
 # A subscriber replaying from the start sees the first life's messages
 # exactly as they were. Then the restart's cancel, the new order, the trade,
 # what client 3 left resting, and that being cancelled when client 3 left.
-timeout 20 "$bin/planck-mdtap" --stream 1 --listen "127.0.0.1:$feed_port" \
+timeout 20 "$bin/planck-mdtap" --allow-unmanaged --stream 1 --listen "127.0.0.1:$feed_port" \
     --retransmit "127.0.0.1:$retransmit_port" --from-start --count 9 \
     > "$work/reborn.log" 2>&1 || fail "the subscriber did not finish after the restart"
 for line in 1 2 3 4; do
@@ -363,7 +363,7 @@ expect again.log '^left at --epoch [0-9]+ --next-report 4$' "the returning clien
 # By now the silent client has had its two seconds. Stream 0 shows the
 # first life's order come and go, then the silent client's order arrive,
 # and then go, with nobody having said a word.
-timeout 20 "$bin/planck-mdtap" --stream 0 --listen "127.0.0.1:$quiet_feed_port" \
+timeout 20 "$bin/planck-mdtap" --allow-unmanaged --stream 0 --listen "127.0.0.1:$quiet_feed_port" \
     --retransmit "127.0.0.1:$retransmit_port" --from-start --count 4 \
     > "$work/dead.log" 2>&1 || fail "the order of a client that went silent was never cancelled"
 expect dead.log '^3 add symbol=2 buy qty=5 price=400 ' "the silent client's order never rested"

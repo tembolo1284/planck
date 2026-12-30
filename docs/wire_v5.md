@@ -182,10 +182,9 @@ Who uses it so far:
 | Consumer | Since | What it does with a no | With a later generation |
 |----------|-------|------------------------|-------------------------|
 | `feed::Receiver` | S-47 | Drops the datagram or the answer, counts it, and does not let it open a gap | Begins the stream again: stale and a snapshot where there is a recovery service |
+| `planck-mdtap` | S-47 | Warns on stderr, and prints nothing of what was refused | Prints `RESTARTED:` and takes its books again |
 
-`planck-mdtap` is built on the receiver, and has no options or warnings of
-its own for this yet. `planck-client` and `planck-standby` do not use it
-yet.
+`planck-client` and `planck-standby` do not use it yet.
 
 ## What this does not do
 
@@ -243,7 +242,7 @@ yet.
 | Step | Where | What | State |
 |-----:|-------|------|-------|
 | V1 | planck | `VenueId` in the wire types and both codecs, the feed header, login and recovery messages, version 5 fixtures, `planck-wire` 0.5.0 | done. Both codecs speak version 5 with the epoch beside the identity, against the same fixtures. |
-| V2 | planck | The gateway, publisher, recovery service and the programs in `apps/` fill in and check the identity and the epoch, twins included. `planckd` goes on printing, in its startup identity line, the epoch it will put on the wire. faraday runs its drills against this step alone: it needs `planckd`, `planck-state-audit` and `planck-replay`, and does not wait for V4 | V2a done: the venue fills. The gateway names the venue in every `LoginAccepted`, the publisher in every datagram with the epoch beside it, and the recovery service at the head of every snapshot and replay. `planckd` takes all of it from one place, so the epoch in its startup line is the epoch on all three, and an unmanaged venue names one start on all three as well. `wire_identity_smoke.py` reads it off raw sockets. V2b under way: the venue refuses at login as rule 5 says, with `WrongVenue`, `StaleVenue` and `TwinVenue`, and warns its operator of the last two. The same script logs in against a real `planckd` to see each. The consumers' rules are one function in both codecs, `Following`, tested against one file of cases (`planck-wire` 0.5.1). The feed receiver keeps them (S-47). Still to do: the options and warnings of `planck-mdtap`, and `planck-client`. |
+| V2 | planck | The gateway, publisher, recovery service and the programs in `apps/` fill in and check the identity and the epoch, twins included. `planckd` goes on printing, in its startup identity line, the epoch it will put on the wire. faraday runs its drills against this step alone: it needs `planckd`, `planck-state-audit` and `planck-replay`, and does not wait for V4 | V2a done: the venue fills. The gateway names the venue in every `LoginAccepted`, the publisher in every datagram with the epoch beside it, and the recovery service at the head of every snapshot and replay. `planckd` takes all of it from one place, so the epoch in its startup line is the epoch on all three, and an unmanaged venue names one start on all three as well. `wire_identity_smoke.py` reads it off raw sockets. V2b under way: the venue refuses at login as rule 5 says, with `WrongVenue`, `StaleVenue` and `TwinVenue`, and warns its operator of the last two. The same script logs in against a real `planckd` to see each. The consumers' rules are one function in both codecs, `Following`, tested against one file of cases (`planck-wire` 0.5.1). The feed receiver and `planck-mdtap` keep them (S-47), and `feed_following_smoke.py` runs the tap beside a real `planckd` through a restart. Still to do: `planck-client`. |
 | V3 | planck | Replication link version 2, the standby keeps the identity, `--identity` with `--replicate`, the generation committed before any port opens | |
 | V4 | maxwell, pauli, faraday | The consumers move to version 5 and follow the rules above | |
 

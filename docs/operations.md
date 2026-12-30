@@ -311,6 +311,22 @@ seconds, and once more as it stops. It does not stop by itself: a client's
 word is not proof, and one mistaken client must not be able to take a
 venue down. Find out which venue is the rightful one, and stop the other.
 
+A feed subscriber can see it as well, and sooner: the other venue's
+datagrams arrive on its group. `planck-mdtap` drops them, stays with the
+venue it follows, and warns on stderr in the same way, at once the first
+time and then no more often than every ten seconds:
+
+```
+planck-mdtap: WARNING: an earlier generation of this history is still sending. This tap follows generation 5. The earlier venue has been replaced and must be stopped. Refused: 12
+planck-mdtap: WARNING: a second venue is sending as generation 5 of this history under another epoch. Two venues were started from one copy of the files. This tap stays with epoch 11479843588520263956. Refused: 3
+planck-mdtap: WARNING: a venue that is not the history followed is on this stream and is not listened to. Refused: 40
+planck-mdtap: WARNING: a venue with no identity is on this stream and is not listened to. Give --allow-unmanaged to listen to one. Refused: 7
+```
+
+The first two are the same two the venue warns of, seen from outside. A
+tap cannot tell which twin is the rightful one either: it stays with the
+one it heard first.
+
 ## When something is stuck
 
 A shard hands its reports to the gateway, its market data to the
@@ -620,6 +636,8 @@ planck-mdtap [--listen ADDRESS:PORT] [--stream N] [--retransmit ADDRESS:PORT]
              [--from-start] [--count N] [--quiet]
 planck-mdtap --recovery ADDRESS:PORT [--stream N] [--snapshot]
              [--replay-from SEQUENCE] [--count N]
+and with either:
+             [--history HEX [--generation N [--epoch N]]] [--allow-unmanaged]
 ```
 
 `--listen` defaults to 239.255.42.1:30001 plus the stream number. With
@@ -642,6 +660,36 @@ stream, oldest first, and the sequence number to apply the feed from.
 `--replay-from N` prints messages N onward, `--count` of them (1000 if
 not given), as the feed carried them. A request the service refuses
 prints `refused:` and the reason, and the exit status is 1.
+
+**Which venue it believes** (S-47). With none of the last four options
+the tap follows the first venue it hears that has an identity, prints
+`following history=... generation=... epoch=...` in the words of
+`planckd`'s own identity line, and from then on believes no other.
+
+| Option | Meaning |
+|--------|---------|
+| `--history HEX` | Only the venue of this history: the 32 hex digits in `planckd`'s identity line. |
+| `--generation N` | The highest generation of it seen so far. An earlier one is refused. Needs `--history`. |
+| `--epoch N` | The epoch of that generation. The same generation under another is refused as a twin. Needs `--generation`. |
+| `--allow-unmanaged` | Listen to a venue started without `--identity`. Not with `--history`. |
+
+A venue started without `--identity` is not listened to unless
+`--allow-unmanaged` is given. The tap says so on stderr and prints
+nothing else.
+
+When the venue starts again the tap prints `RESTARTED:` with the new
+generation and epoch. The stream is numbered from 1 again. With
+`--recovery` the tap goes `STALE:`, takes the books again and prints
+`WHOLE:`. Without it the tap carries on from the new stream.
+
+On the way out it prints `left at --history ... --generation ... --epoch
+...`. Start it again with those and it follows the same start and no
+earlier one. The summary line ends with `venue_restarts` and
+`other_venues`, the number of datagrams and answers it refused.
+
+The second form judges the venue named at the head of the answer in the
+same way, prints `venue history=...` for one it believes, and for one it
+does not prints `refused:` with the reason and nothing of the answer.
 
 ### planck-standby
 

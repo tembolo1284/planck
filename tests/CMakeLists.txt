@@ -179,6 +179,15 @@ if(TARGET planckd)
                          ${CMAKE_CURRENT_SOURCE_DIR}/e2e/wire_identity_smoke.py
                          $<TARGET_FILE_DIR:planckd>)
         set_tests_properties(wire_identity_smoke PROPERTIES LABELS e2e TIMEOUT 120)
+
+        # The other side of it: planck-mdtap beside a real planckd, through
+        # a restart of the venue, and sent datagrams by venues it must not
+        # believe.
+        add_test(NAME feed_following_smoke
+                 COMMAND ${Python3_EXECUTABLE} -IB
+                         ${CMAKE_CURRENT_SOURCE_DIR}/e2e/feed_following_smoke.py
+                         $<TARGET_FILE_DIR:planckd>)
+        set_tests_properties(feed_following_smoke PROPERTIES LABELS e2e TIMEOUT 180)
     endif()
 
     add_test(
