@@ -13,6 +13,7 @@
 #include "planck/core/types.hpp"
 #include "planck/net/socket.hpp"
 #include "planck/wire/codec.hpp"
+#include "planck/wire/following.hpp"
 #include "planck/wire/market_data.hpp"
 #include "planck/wire/recovery.hpp"
 
@@ -38,6 +39,12 @@ struct ReceiverConfig {
     // the receiver goes stale, gets the messages or a snapshot from the
     // service, and says when it is whole again. See Receiver::stale().
     net::Endpoint recovery_server{};
+    // Which venue to believe (wire version 5, wire/following.hpp). As it
+    // stands here no history is expected, so the first venue heard becomes
+    // the one followed, and an unmanaged venue is refused. Name a history
+    // in `venue` to hold the receiver to it from the start, with the highest
+    // generation seen and its epoch if they were kept from an earlier run.
+    wire::Following follows{};
 };
 
 struct ReceiverStats {
@@ -60,6 +67,19 @@ struct ReceiverStats {
     // be reached, went quiet, said something senseless, or refused for a
     // reason that waiting does not cure. The receiver tries again.
     std::uint64_t recovery_failures = 0;
+    // Datagrams, and answers of the recovery service, refused for the venue
+    // that sent them: another history, a generation below the one followed,
+    // the generation followed under another epoch, and an unmanaged venue
+    // where none is allowed. Nothing in them was delivered or believed. Any
+    // of the first three going up means a second venue is speaking where
+    // this receiver listens.
+    std::uint64_t wrong_venue = 0;
+    std::uint64_t stale_venue = 0;
+    std::uint64_t twin_venue = 0;
+    std::uint64_t unmanaged_venue = 0;
+    // Times the venue followed came back as a later generation. Each one
+    // begins the stream again: see Receiver.
+    std::uint64_t venue_restarts = 0;
 };
 
 // The subscriber's side of the feed. Takes datagrams as they arrive, in
@@ -87,6 +107,21 @@ struct ReceiverStats {
 // each with the snapshot's last_sequence as its sequence number. After
 // that come the feed's own messages, numbered as ever. A handler that
 // keeps books needs to know SnapshotBegin and nothing else new.
+//
+// Every datagram, and the head of every answer from the recovery service,
+// names the venue and the start that sent it, and the receiver follows one
+// (wire::Following, docs/wire_v5.md). What another history, an earlier
+// generation, a twin or an unwanted unmanaged venue sends is counted and
+// otherwise ignored: it is not delivered, and it does not open a gap.
+//
+// A later generation of the history followed is the venue started again.
+// Its stream is numbered from 1 once more, and nothing held from the
+// generation before carries on. With a recovery service the receiver goes
+// stale and begins with a snapshot, so the handler is told to throw its
+// books away. With none it carries on from the new stream and stale() stays
+// true: the handler's books are those of a venue that is gone. Either way
+// stats().venue_restarts goes up. An unmanaged venue names no generation,
+// so its restart is not seen at all.
 class Receiver {
 public:
     // How long to wait for a retransmission before asking again, and how
@@ -102,6 +137,9 @@ public:
     static constexpr core::Nanos kRecoveryTimeout{5'000'000'000};
     static constexpr core::Nanos kRecoveryRetry{250'000'000};
     static constexpr core::Nanos kRecoveryAskAgain{20'000'000};
+    // How soon to try a service again that answered as a venue this
+    // receiver does not follow.
+    static constexpr core::Nanos kRecoveryOtherVenue{1'000'000'000};
     // Messages asked for in one replay. Halved if the service says TooMany.
     static constexpr std::uint32_t kReplayMessages = 16384;
 
@@ -188,6 +226,10 @@ public:
         return live_.local_endpoint(out);
     }
     [[nodiscard]] const ReceiverStats& stats() const noexcept { return stats_; }
+    // Which venue is followed, and which start of it. A subscriber that
+    // keeps anything across its own restart keeps this, and hands it back
+    // in ReceiverConfig::follows.
+    [[nodiscard]] const wire::Following& following() const noexcept { return follows_; }
 
 private:
     static constexpr std::size_t kMaxDatagramsPerPoll = 64;
@@ -196,6 +238,15 @@ private:
     // any gap it reveals. Fills header on true.
     [[nodiscard]] bool accept(std::span<const std::byte> datagram,
                               wire::PacketHeader& header) noexcept;
+    // Whether the venue that sent a datagram is the one followed. Follows
+    // it if this is the first, or a later generation. Counts it if not.
+    [[nodiscard]] bool believes(const wire::VenueId& venue, std::uint64_t epoch) noexcept;
+    // The same question of the head of a snapshot or a replay. On false the
+    // answer is not to be read any further.
+    [[nodiscard]] bool believes_answer(const wire::VenueId& venue, std::uint64_t epoch) noexcept;
+    [[nodiscard]] bool refused_venue(wire::Verdict verdict) noexcept;
+    // The venue has started again. Forget the place in its old stream.
+    void begin_again() noexcept;
     void made_progress() noexcept;
     void chase_gap() noexcept;
     void send_request() noexcept;
@@ -289,6 +340,8 @@ private:
     std::uint64_t last_request_ns_ = 0;
     std::uint32_t requests_unanswered_ = 0;
     std::uint16_t stream_id_ = 0;
+    bool from_start_ = false;
+    wire::Following follows_{};
     ReceiverStats stats_{};
 };
 

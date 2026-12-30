@@ -177,6 +177,34 @@ protected:
         return header;
     }
 
+    // One history at generation `n`, and the publisher's settings for a
+    // venue that is that start.
+    static wire::VenueId generation(std::uint64_t n) {
+        return {.history_high = 0xA1A2'A3A4'A5A6'A7A8, .history_low = 0xB1B2'B3B4'B5B6'B7B8,
+                .generation = n};
+    }
+    static PublisherConfig venue_at(std::uint64_t n, std::uint64_t epoch) {
+        PublisherConfig config;
+        config.venue = generation(n);
+        config.epoch = epoch;
+        return config;
+    }
+
+    // The datagram as another venue, or another start of this one, would
+    // have sent it. `sequence` of 0 leaves its place in the stream alone.
+    static std::vector<std::byte> stamped(std::vector<std::byte> datagram,
+                                          const wire::VenueId& venue, std::uint64_t epoch,
+                                          std::uint64_t sequence = 0) {
+        wire::PacketHeader header = header_of(datagram);
+        header.venue = venue;
+        header.epoch = epoch;
+        if (sequence != 0) {
+            header.sequence = sequence;
+        }
+        std::memcpy(datagram.data(), &header, sizeof(header));
+        return datagram;
+    }
+
     // A receiver that listens on a port nobody sends to. The test feeds it
     // datagrams by hand, and it talks to the real publisher for recovery.
     void init_receiver(Receiver& receiver, bool from_start = false, bool with_server = true) {
@@ -184,6 +212,7 @@ protected:
         config.listen = {net::kLoopback, 0};
         config.stream_id = 2;  // small_shard() is shard 2
         config.from_start = from_start;
+        config.follows = follows_;
         if (with_server) {
             config.retransmit_server = server_;
         }
@@ -214,6 +243,10 @@ protected:
     // What captured() has read off the tap so far.
     std::uint64_t tap_messages_ = 0;
     std::uint64_t tap_heartbeats_ = 0;
+    // What a receiver made here is told to believe. The publisher of most
+    // tests has no identity, so an unmanaged venue is allowed unless a test
+    // says otherwise.
+    wire::Following follows_{.allow_unmanaged = true};
 };
 
 TEST(PublisherConfigTest, RejectsBadConfigurations) {
@@ -474,6 +507,192 @@ TEST_F(FeedTest, APublisherGivenNoIdentityNamesNone) {
         EXPECT_EQ(header.venue, wire::VenueId{});
         EXPECT_EQ(header.epoch, 0U);
     }
+}
+
+// The consumers' rules of wire version 5 (docs/wire_v5.md), as a feed
+// subscriber keeps them. The rules themselves are wire::Following and have
+// their own tests. These are about what the receiver does with each answer.
+TEST_F(FeedTest, AnUnmanagedVenueIsHeardOnlyByAReceiverToldToAllowOne) {
+    publish_adds(3);
+    const auto datagrams = captured();
+    ASSERT_FALSE(datagrams.empty());
+
+    follows_ = {};
+    Receiver strict;
+    init_receiver(strict);
+    Delivered nothing;
+    for (const auto& datagram : datagrams) {
+        EXPECT_EQ(strict.ingest(datagram, nothing), 0U);
+    }
+    EXPECT_TRUE(nothing.sequences.empty());
+    EXPECT_EQ(strict.stats().unmanaged_venue, datagrams.size());
+    EXPECT_EQ(strict.stats().datagrams, 0U);
+    EXPECT_EQ(strict.next_sequence(), 0U) << "it has no place in a stream it does not believe";
+    EXPECT_FALSE(strict.following().started);
+
+    follows_ = {.allow_unmanaged = true};
+    Receiver lab;
+    init_receiver(lab);
+    Delivered delivered;
+    for (const auto& datagram : datagrams) {
+        static_cast<void>(lab.ingest(datagram, delivered));
+    }
+    EXPECT_EQ(delivered.sequences.size(), 3U);
+    EXPECT_EQ(lab.stats().unmanaged_venue, 0U);
+    EXPECT_TRUE(lab.following().started);
+}
+
+TEST_F(FeedTest, TheFirstVenueHeardIsFollowedAndNoOtherIsBelieved) {
+    start(venue_at(3, 100));
+    publish_adds(3);
+    const auto first = captured();
+    publish_adds(2);
+    const auto second = captured();
+    ASSERT_EQ(first.size(), 1U);
+    ASSERT_EQ(second.size(), 1U);
+
+    follows_ = {};
+    Receiver receiver;
+    init_receiver(receiver);
+    Delivered delivered;
+    EXPECT_EQ(receiver.ingest(first[0], delivered), 3U);
+    EXPECT_EQ(receiver.following().venue, generation(3));
+    EXPECT_EQ(receiver.following().epoch, 100U);
+    const wire::Following followed = receiver.following();
+
+    // The next datagram of the stream, as sent by everyone it might be
+    // mistaken for.
+    wire::VenueId elsewhere = generation(3);
+    elsewhere.history_low ^= 1;
+    EXPECT_EQ(receiver.ingest(stamped(second[0], elsewhere, 100), delivered), 0U);
+    EXPECT_EQ(receiver.stats().wrong_venue, 1U);
+    EXPECT_EQ(receiver.ingest(stamped(second[0], generation(2), 55), delivered), 0U);
+    EXPECT_EQ(receiver.stats().stale_venue, 1U) << "the venue that was replaced";
+    EXPECT_EQ(receiver.ingest(stamped(second[0], generation(3), 101), delivered), 0U);
+    EXPECT_EQ(receiver.stats().twin_venue, 1U) << "a second start from a copy of the files";
+    EXPECT_EQ(receiver.ingest(stamped(second[0], wire::VenueId{}, 100), delivered), 0U);
+    EXPECT_EQ(receiver.stats().wrong_venue, 2U) << "an unmanaged venue is not this history";
+    // One of them far ahead in its own stream. It must not be able to make
+    // the receiver think it has missed anything.
+    EXPECT_EQ(receiver.ingest(stamped(second[0], generation(3), 101, 9000), delivered), 0U);
+    EXPECT_EQ(receiver.stats().twin_venue, 2U);
+    EXPECT_FALSE(receiver.recovering()) << "a venue that is not followed opened a gap";
+
+    EXPECT_EQ(delivered.sequences.size(), 3U);
+    EXPECT_EQ(receiver.next_sequence(), 4U);
+    EXPECT_EQ(receiver.stats().datagrams, 1U);
+    EXPECT_EQ(receiver.following(), followed) << "a refusal changed what is followed";
+
+    // And the venue it follows is still heard.
+    EXPECT_EQ(receiver.ingest(second[0], delivered), 2U);
+    EXPECT_TRUE(delivered.contiguous_from(1));
+    EXPECT_EQ(receiver.next_sequence(), 6U);
+    EXPECT_EQ(receiver.stats().venue_restarts, 0U);
+    EXPECT_FALSE(receiver.stale());
+}
+
+TEST_F(FeedTest, AReceiverHeldToAHistoryRefusesTheOthersFromItsFirstDatagram) {
+    start(venue_at(4, 100));
+    publish_adds(3);
+    const auto datagrams = captured();
+    ASSERT_EQ(datagrams.size(), 1U);
+    wire::VenueId elsewhere = generation(4);
+    elsewhere.history_high ^= 1;
+
+    // Told the history and nothing more.
+    follows_ = {.venue = generation(0)};
+    Receiver told;
+    init_receiver(told);
+    Delivered delivered;
+    EXPECT_EQ(told.ingest(stamped(datagrams[0], elsewhere, 100), delivered), 0U);
+    EXPECT_EQ(told.stats().wrong_venue, 1U);
+    EXPECT_FALSE(told.following().started);
+    EXPECT_EQ(told.ingest(datagrams[0], delivered), 3U);
+    EXPECT_EQ(told.following().venue, generation(4));
+
+    // One that kept the start it followed across its own restart (rule 6).
+    follows_ = {.venue = generation(4), .epoch = 100};
+    Receiver kept;
+    init_receiver(kept);
+    Delivered again;
+    EXPECT_EQ(kept.ingest(stamped(datagrams[0], generation(3), 90), again), 0U);
+    EXPECT_EQ(kept.stats().stale_venue, 1U);
+    EXPECT_EQ(kept.ingest(stamped(datagrams[0], generation(4), 101), again), 0U);
+    EXPECT_EQ(kept.stats().twin_venue, 1U);
+    EXPECT_FALSE(kept.following().started);
+    EXPECT_EQ(kept.ingest(datagrams[0], again), 3U);
+    EXPECT_TRUE(kept.following().started);
+    EXPECT_EQ(kept.stats().venue_restarts, 0U) << "the start it kept is not a restart";
+}
+
+// Rule 5 with nobody to ask for the new books. The venue's stream begins
+// again at 1, and the receiver must begin again with it and not sit deaf
+// waiting for a number the new stream will not reach for a long time.
+TEST_F(FeedTest, ALaterGenerationBeginsTheStreamAgainAndWithNoServiceTheBooksAreWrong) {
+    start(venue_at(3, 100));
+    publish_adds(5);
+    const auto before = captured();
+
+    follows_ = {};
+    Receiver receiver;
+    init_receiver(receiver, false, false);
+    Delivered delivered;
+    for (const auto& datagram : before) {
+        static_cast<void>(receiver.ingest(datagram, delivered));
+    }
+    ASSERT_EQ(receiver.next_sequence(), 6U);
+    EXPECT_FALSE(receiver.stale());
+
+    // The venue is started again: one generation on, a new epoch, and a
+    // stream numbered from 1.
+    start(venue_at(4, 200));
+    publish_adds(3);
+    const auto after = captured();
+    ASSERT_EQ(after.size(), 1U);
+    ASSERT_EQ(header_of(after[0]).sequence, 1U);
+    EXPECT_EQ(receiver.ingest(after[0], delivered), 3U);
+
+    EXPECT_EQ(receiver.stats().venue_restarts, 1U);
+    EXPECT_EQ(receiver.following().venue, generation(4));
+    EXPECT_EQ(receiver.following().epoch, 200U);
+    EXPECT_EQ(receiver.next_sequence(), 4U);
+    ASSERT_EQ(delivered.sequences.size(), 8U);
+    EXPECT_EQ(delivered.sequences[5], 1U) << "the new stream was not taken from its first message";
+    EXPECT_TRUE(receiver.stale()) << "books kept through a restart, with no snapshot, are wrong";
+    EXPECT_EQ(receiver.stats().lost, 0U) << "nothing of either stream was lost";
+    EXPECT_FALSE(receiver.recovering());
+
+    // The venue that was replaced is still out there. It is not listened to.
+    EXPECT_EQ(receiver.ingest(stamped(before[0], generation(3), 100, 6), delivered), 0U);
+    EXPECT_EQ(receiver.stats().stale_venue, 1U);
+    EXPECT_EQ(receiver.next_sequence(), 4U);
+}
+
+TEST_F(FeedTest, AReceiverThatBeganAtTheStartBeginsALaterGenerationAtItsStartToo) {
+    start(venue_at(3, 100));
+    publish_adds(4);
+    const auto before = captured();
+    follows_ = {};
+    Receiver receiver;
+    init_receiver(receiver, true, false);
+    Delivered delivered;
+    for (const auto& datagram : before) {
+        static_cast<void>(receiver.ingest(datagram, delivered));
+    }
+    ASSERT_EQ(receiver.next_sequence(), 5U);
+
+    start(venue_at(4, 200));
+    publish_adds(3);
+    static_cast<void>(captured());
+    publish_adds(3);
+    const auto later = captured();
+    ASSERT_EQ(later.size(), 1U);
+    ASSERT_EQ(header_of(later[0]).sequence, 4U);
+    // The first datagram of the new stream never arrived.
+    EXPECT_EQ(receiver.ingest(later[0], delivered), 0U);
+    EXPECT_EQ(receiver.stats().venue_restarts, 1U);
+    EXPECT_EQ(receiver.next_sequence(), 1U) << "it still wants the new stream from its start";
+    EXPECT_TRUE(receiver.recovering());
 }
 
 TEST_F(FeedTest, DuplicateAndForeignDatagramsAreIgnored) {
@@ -803,6 +1022,7 @@ TEST_F(FeedTest, BooksRebuiltOverTheNetworkMatchTheEngine) {
     receiver_config.listen = {net::kLoopback, 0};
     receiver_config.stream_id = 2;
     receiver_config.retransmit_server = server_;
+    receiver_config.follows = follows_;
     Receiver receiver;
     ASSERT_EQ(receiver.init(receiver_config), Status::Ok);
     net::Endpoint where;
@@ -1051,6 +1271,7 @@ protected:
         config.listen = {net::kLoopback, 0};
         config.stream_id = 2;
         config.from_start = from_start;
+        config.follows = follows_;
         config.recovery_server = recovery_server;
         if (with_retransmit) {
             config.retransmit_server = server_;
@@ -1081,6 +1302,21 @@ protected:
             static_cast<void>(service_->poll());
             ::usleep(50);
         }
+    }
+
+    // Let everyone talk until `done` says so, or five seconds pass. Says
+    // whether it did. For waiting on something that must happen, where
+    // talk_for() is for giving something time that must not.
+    template <typename Done>
+    bool talk_until(Receiver& receiver, Books& books, Done done) {
+        const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!done() && std::chrono::steady_clock::now() < give_up) {
+            static_cast<void>(receiver.poll(books));
+            static_cast<void>(publisher_->poll());
+            static_cast<void>(service_->poll());
+            ::usleep(50);
+        }
+        return done();
     }
 
     static bool in_order(const std::vector<std::uint64_t>& sequences) {
@@ -1340,6 +1576,135 @@ TEST_F(FeedRecoveryTest, AServiceThatHasLostTheStreamLeavesTheReceiverStale) {
     EXPECT_GE(service_->stats().rejected[not_ready], 1U);
 }
 
+// Wire version 5 and the recovery service. The head of every snapshot and
+// replay names the venue that made it, and the receiver believes it no more
+// readily than it believes a datagram.
+TEST_F(FeedRecoveryTest, ALaterGenerationIsBegunWithASnapshotAndAnOldServiceIsNotBelieved) {
+    recovery::ServiceConfig service;
+    service.venue = generation(3);
+    service.epoch = 100;
+    start_venue(service, venue_at(3, 100));
+    const auto datagrams = publish(40);
+
+    follows_ = {};
+    Receiver receiver;
+    init(receiver, false, false, recovery_);
+    Books books;
+    converse(receiver, books);
+    ASSERT_FALSE(receiver.stale());
+    ASSERT_EQ(books.snapshots, 1U);
+    ASSERT_EQ(receiver.following().venue, generation(3));
+
+    // The venue starts again, and its first datagram arrives. The service
+    // this receiver knows of is still the old venue's.
+    EXPECT_EQ(receiver.ingest(stamped(datagrams[0], generation(4), 200, 1), books), 0U)
+        << "the new stream was delivered into books of the old one";
+    EXPECT_TRUE(receiver.stale());
+    EXPECT_EQ(receiver.stats().venue_restarts, 1U);
+    EXPECT_EQ(receiver.stats().stale_periods, 2U);
+    EXPECT_EQ(receiver.next_sequence(), 0U) << "it kept its place in a stream that is over";
+
+    ASSERT_TRUE(talk_until(receiver, books, [&] { return receiver.stats().stale_venue != 0; }))
+        << "the old service was never asked, or was believed";
+    talk_for(receiver, books, std::chrono::milliseconds(150));
+    EXPECT_TRUE(receiver.stale()) << "it took its new books from the venue that was replaced";
+    EXPECT_EQ(receiver.stats().stale_venue, 1U);
+    EXPECT_EQ(books.snapshots, 1U) << "a snapshot of the old venue reached the handler";
+    EXPECT_GE(receiver.stats().recovery_failures, 1U);
+    EXPECT_EQ(receiver.stats().snapshots, 1U);
+    EXPECT_EQ(receiver.following().venue, generation(4));
+}
+
+TEST_F(FeedRecoveryTest, AServiceOfALaterGenerationIsFollowedAndAskedAgainForItsBooks) {
+    recovery::ServiceConfig service;
+    service.venue = generation(4);
+    service.epoch = 200;
+    start_venue(service, venue_at(4, 200));
+    const auto datagrams = publish(300);
+
+    follows_ = {};
+    Receiver receiver;
+    init(receiver, false, false, recovery_);
+    Books books;
+    // The last thing heard on the group was the venue before, a long way
+    // into a stream that is now over.
+    EXPECT_EQ(receiver.ingest(stamped(datagrams[0], generation(3), 100, 5000), books), 0U);
+    ASSERT_EQ(receiver.following().venue, generation(3));
+
+    converse(receiver, books);
+    ASSERT_FALSE(receiver.stale()) << "it is still waiting for the old stream to catch up";
+    EXPECT_EQ(receiver.stats().venue_restarts, 1U);
+    EXPECT_EQ(receiver.following().venue, generation(4));
+    EXPECT_EQ(receiver.following().epoch, 200U);
+    EXPECT_EQ(receiver.next_sequence(), 301U);
+    EXPECT_EQ(books.snapshots, 1U) << "the answer that told it of the restart was not the one "
+                                      "it had asked the new venue for";
+    EXPECT_EQ(books.snapshot(), truth_.snapshot());
+    EXPECT_EQ(books.misfits, 0U);
+    EXPECT_EQ(receiver.stats().stale_periods, 1U);
+    EXPECT_EQ(receiver.stats().stale_venue, 0U);
+}
+
+TEST_F(FeedRecoveryTest, AReplayKeptByAVenueThatWasReplacedIsNotBelieved) {
+    recovery::ServiceConfig service;
+    service.venue = generation(4);
+    service.epoch = 200;
+    start_venue(service, venue_at(4, 200));
+    const auto datagrams = publish(300);
+    const std::uint16_t first_count = header_of(datagrams[0]).count;
+    ASSERT_LT(first_count, 300);
+
+    // The receiver follows generation 5, which numbers its stream as any
+    // generation does. It misses some of it, and the only service it knows
+    // of is the one generation 4 left running, which holds messages under
+    // the very numbers that are missing.
+    follows_ = {};
+    Receiver receiver;
+    init(receiver, true, false, recovery_);
+    Books books;
+    EXPECT_EQ(receiver.ingest(stamped(datagrams[0], generation(5), 300), books), first_count);
+    EXPECT_EQ(receiver.ingest(stamped(datagrams[0], generation(5), 300, 250), books), 0U);
+    ASSERT_TRUE(receiver.recovering());
+
+    ASSERT_TRUE(talk_until(receiver, books, [&] {
+        return receiver.stats().stale_venue != 0 || receiver.stats().replayed != 0;
+    })) << "the service was never asked, so nothing was put to the test";
+    talk_for(receiver, books, std::chrono::milliseconds(150));
+    EXPECT_TRUE(receiver.stale());
+    EXPECT_EQ(receiver.stats().replays, 1U);
+    EXPECT_EQ(receiver.stats().stale_venue, 1U);
+    EXPECT_EQ(receiver.stats().replayed, 0U) << "messages of the old venue filled the gap";
+    EXPECT_EQ(receiver.next_sequence(), std::uint64_t{first_count} + 1);
+    EXPECT_EQ(books.feed_sequences.size(), first_count);
+    EXPECT_EQ(receiver.following().venue, generation(5));
+}
+
+TEST_F(FeedRecoveryTest, AServiceThatIsATwinOfTheVenueHeardIsNotBelieved) {
+    recovery::ServiceConfig service;
+    service.venue = generation(4);
+    service.epoch = 201;
+    start_venue(service, venue_at(4, 200));
+
+    follows_ = {};
+    Receiver receiver;
+    init(receiver, false, false, recovery_);
+    Books books;
+    for (const auto& datagram : publish(20)) {
+        EXPECT_EQ(receiver.ingest(datagram, books), 0U);
+    }
+    ASSERT_EQ(receiver.following().epoch, 200U);
+
+    ASSERT_TRUE(talk_until(receiver, books, [&] {
+        return receiver.stats().twin_venue != 0 || books.snapshots != 0;
+    })) << "the service was never asked, so nothing was put to the test";
+    talk_for(receiver, books, std::chrono::milliseconds(150));
+    EXPECT_TRUE(receiver.stale());
+    EXPECT_EQ(receiver.stats().twin_venue, 1U);
+    EXPECT_EQ(books.snapshots, 0U);
+    EXPECT_EQ(receiver.stats().snapshots, 0U);
+    EXPECT_EQ(receiver.following().epoch, 200U);
+}
+
 // The promise of step 5, with the network at its worst: datagrams dropped
 // one in five, and twice nothing at all for a long while. Whatever
 // happens, the subscriber's books end as the venue's, and it never claimed
@@ -1406,6 +1771,7 @@ TEST(FeedMulticast, RealGroupOnThisHost) {
     ReceiverConfig receiver_config;
     receiver_config.listen = group;
     receiver_config.stream_id = 2;
+    receiver_config.follows.allow_unmanaged = true;
     Receiver receiver;
     if (const Status status = receiver.init(receiver_config); status != Status::Ok) {
         GTEST_SKIP() << "cannot join a multicast group here: " << core::to_string(status);

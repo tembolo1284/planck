@@ -396,6 +396,14 @@ handler that keeps books clears them at `SnapshotBegin` and needs to know
 nothing else. If the service cannot be reached or will not help, the
 receiver stays stale and tries again. It does not go back to guessing.
 
+It follows one venue and one start of it (`ReceiverConfig::follows`, a
+`wire::Following`, S-47). The identity in a datagram, or at the head of a
+snapshot or a replay, is judged before anything else in it. A venue that is
+not the one followed is dropped and counted, and its sequence numbers are
+never looked at. A later generation of the venue followed begins the stream
+again: the place in the old stream and any gap in it are forgotten, and
+with a recovery service the receiver goes stale and starts from a snapshot.
+
 **The retransmit port is rationed** (S-40): a budget of messages a second
 for each address, kept for the 64 addresses heard from most recently, and
 one for the port as a whole. The second is the one that holds against

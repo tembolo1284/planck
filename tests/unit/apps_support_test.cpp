@@ -166,6 +166,136 @@ TEST(FormatEndpoint, IsDottedQuadAndPort) {
     EXPECT_STREQ(format_endpoint({0xFFFFFFFFU, 65535}).c_str(), "255.255.255.255:65535");
 }
 
+// ---- which venue a program listens to ----
+
+TEST(ParseHistory, TakesThe32DigitsPlanckdPrintsAndNothingElse) {
+    wire::VenueId venue{.history_high = 0, .history_low = 0, .generation = 7};
+    ASSERT_TRUE(parse_history("0123456789abcdefFEDCBA9876543210", venue));
+    EXPECT_EQ(venue.history_high, 0x0123'4567'89AB'CDEFU);
+    EXPECT_EQ(venue.history_low, 0xFEDC'BA98'7654'3210U);
+    EXPECT_EQ(venue.generation, 7U) << "the generation is not part of a history";
+
+    const wire::VenueId before = venue;
+    EXPECT_FALSE(parse_history("", venue));
+    EXPECT_FALSE(parse_history("0123456789abcdefFEDCBA987654321", venue)) << "31 digits";
+    EXPECT_FALSE(parse_history("0123456789abcdefFEDCBA98765432100", venue)) << "33 digits";
+    EXPECT_FALSE(parse_history("0123456789abcdefFEDCBA987654321g", venue));
+    EXPECT_FALSE(parse_history("0123456789abcdef-EDCBA9876543210", venue)) << "a sign is no digit";
+    EXPECT_FALSE(parse_history("+123456789abcdefFEDCBA9876543210", venue));
+    EXPECT_FALSE(parse_history("0x23456789abcdefFEDCBA9876543210", venue));
+    EXPECT_FALSE(parse_history("00000000000000000000000000000000", venue))
+        << "all zero is a venue with no history";
+    EXPECT_EQ(venue, before) << "written only on success";
+
+    ASSERT_TRUE(parse_history("00000000000000000000000000000001", venue));
+    EXPECT_EQ(venue.history_high, 0U);
+    EXPECT_EQ(venue.history_low, 1U);
+}
+
+TEST(FormatVenue, IsWhatPlanckdPrintsAndReadsBackAsItWasWritten) {
+    const wire::VenueId venue{.history_high = 0x0123'4567'89AB'CDEF,
+                              .history_low = 0x0000'0000'0000'00A1,
+                              .generation = 12};
+    EXPECT_STREQ(format_venue(venue, 99).c_str(),
+                 "history=0123456789abcdef00000000000000a1 generation=12 epoch=99");
+    EXPECT_STREQ(format_venue(wire::VenueId{}, 99).c_str(), "no identity");
+    // The longest possible result must fit.
+    const wire::VenueId longest{.history_high = ~std::uint64_t{0},
+                                .history_low = ~std::uint64_t{0},
+                                .generation = ~std::uint64_t{0}};
+    EXPECT_STREQ(format_venue(longest, ~std::uint64_t{0}).c_str(),
+                 "history=ffffffffffffffffffffffffffffffff generation=18446744073709551615 "
+                 "epoch=18446744073709551615");
+
+    // Kept in a variable: the text lives inside what format_venue returns.
+    wire::VenueId back;
+    const VenueText text = format_venue(venue, 99);
+    ASSERT_TRUE(parse_history(std::string_view{text.c_str()}.substr(8, 32), back));
+    EXPECT_TRUE(back.same_history(venue));
+}
+
+TEST(WhyRefused, HasWordsForEveryNoAndNoneForAYes) {
+    using wire::Verdict;
+    for (const Verdict yes : {Verdict::Same, Verdict::First, Verdict::Newer}) {
+        EXPECT_TRUE(why_refused(yes).empty());
+    }
+    std::vector<std::string_view> said;
+    for (const Verdict no :
+         {Verdict::WrongHistory, Verdict::Stale, Verdict::Twin, Verdict::Unmanaged}) {
+        const std::string_view why = why_refused(no);
+        EXPECT_FALSE(why.empty());
+        for (const std::string_view other : said) {
+            EXPECT_NE(why, other) << "two refusals read the same";
+        }
+        said.push_back(why);
+    }
+    EXPECT_NE(why_refused(Verdict::Unmanaged).find("--allow-unmanaged"), std::string_view::npos)
+        << "the one refusal an option cures should name the option";
+}
+
+TEST(VenueOptions, BecomeWhatAFollowingStartsFrom) {
+    {
+        const CommandLine line({});
+        Args args = line.args();
+        wire::Following follows{.epoch = 5, .started = true, .allow_unmanaged = true};
+        ASSERT_TRUE(venue_options(args, follows));
+        EXPECT_EQ(follows, wire::Following{}) << "with no options: any history, none unmanaged";
+        EXPECT_TRUE(args.finish());
+    }
+    {
+        const CommandLine line({"--history", "0123456789abcdef00000000000000a1"});
+        Args args = line.args();
+        wire::Following follows;
+        ASSERT_TRUE(venue_options(args, follows));
+        EXPECT_EQ(follows.venue.history_high, 0x0123'4567'89AB'CDEFU);
+        EXPECT_EQ(follows.venue.history_low, 0xA1U);
+        EXPECT_EQ(follows.venue.generation, 0U) << "a history that has not been seen yet";
+        EXPECT_FALSE(follows.started);
+        EXPECT_FALSE(follows.allow_unmanaged);
+        EXPECT_TRUE(args.finish());
+    }
+    {
+        const CommandLine line(
+            {"--generation=4", "--history=0123456789abcdef00000000000000a1"});
+        Args args = line.args();
+        wire::Following follows;
+        ASSERT_TRUE(venue_options(args, follows));
+        EXPECT_EQ(follows.venue.generation, 4U);
+        EXPECT_EQ(follows.epoch, 0U) << "the epoch is each program's own option";
+        EXPECT_TRUE(args.finish());
+    }
+    {
+        const CommandLine line({"--allow-unmanaged"});
+        Args args = line.args();
+        wire::Following follows;
+        ASSERT_TRUE(venue_options(args, follows));
+        EXPECT_TRUE(follows.allow_unmanaged);
+        EXPECT_FALSE(follows.venue.managed());
+        EXPECT_TRUE(args.finish());
+    }
+}
+
+TEST(VenueOptions, RefuseWhatCannotBeMeant) {
+    const char* const history = "0123456789abcdef00000000000000a1";
+    const std::vector<std::vector<const char*>> bad = {
+        {"--generation", "4"},
+        {"--history", "0123"},
+        {"--history", "00000000000000000000000000000000"},
+        {"--history", history, "--generation", "0"},
+        {"--history", history, "--generation", "many"},
+        {"--history", history, "--allow-unmanaged"},
+        {"--history"},
+    };
+    for (const std::vector<const char*>& words : bad) {
+        const CommandLine line(words);
+        Args args = line.args();
+        const wire::Following before{.epoch = 77};
+        wire::Following follows = before;
+        EXPECT_FALSE(venue_options(args, follows)) << words.front() << " " << words.size();
+        EXPECT_EQ(follows, before) << "written only on success";
+    }
+}
+
 TEST(Stuck, NothingWaitingIsNotStuck) {
     bool warned = false;
     EXPECT_EQ(stuck(0, 5'000, 1'000, warned), Stuck::No);

@@ -168,6 +168,101 @@ ShortText format_endpoint(net::Endpoint endpoint) noexcept {
     return text;
 }
 
+bool parse_history(std::string_view text, wire::VenueId& out) noexcept {
+    constexpr std::size_t kDigits = 16;
+    if (text.size() != 2 * kDigits) {
+        return false;
+    }
+    std::array<std::uint64_t, 2> halves{};
+    for (std::size_t half = 0; half < halves.size(); ++half) {
+        const char* const first = text.data() + (half * kDigits);
+        for (std::size_t i = 0; i < kDigits; ++i) {
+            const char c = first[i];
+            const bool digit = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+                               (c >= 'A' && c <= 'F');
+            if (!digit) {
+                return false;  // from_chars would take a sign
+            }
+        }
+        const std::from_chars_result result =
+            std::from_chars(first, first + kDigits, halves[half], 16);
+        if (result.ec != std::errc{} || result.ptr != first + kDigits) {
+            return false;
+        }
+    }
+    if (halves[0] == 0 && halves[1] == 0) {
+        return false;
+    }
+    out.history_high = halves[0];
+    out.history_low = halves[1];
+    return true;
+}
+
+VenueText format_venue(const wire::VenueId& venue, std::uint64_t epoch) noexcept {
+    VenueText text;
+    if (!venue.managed()) {
+        static_cast<void>(std::snprintf(text.chars.data(), text.chars.size(), "no identity"));
+        return text;
+    }
+    static_cast<void>(std::snprintf(text.chars.data(), text.chars.size(),
+                                    "history=%016llx%016llx generation=%llu epoch=%llu",
+                                    static_cast<unsigned long long>(venue.history_high),
+                                    static_cast<unsigned long long>(venue.history_low),
+                                    static_cast<unsigned long long>(venue.generation),
+                                    static_cast<unsigned long long>(epoch)));
+    return text;
+}
+
+std::string_view why_refused(wire::Verdict verdict) noexcept {
+    switch (verdict) {
+        case wire::Verdict::Same:
+        case wire::Verdict::First:
+        case wire::Verdict::Newer:
+            break;
+        case wire::Verdict::WrongHistory:
+            return "it is not the history followed";
+        case wire::Verdict::Stale:
+            return "it is an earlier generation than the one followed, and has been replaced";
+        case wire::Verdict::Twin:
+            return "it is the generation followed under another epoch: two venues were "
+                   "started from one copy of the files";
+        case wire::Verdict::Unmanaged:
+            return "it has no identity, and --allow-unmanaged was not given";
+    }
+    return {};
+}
+
+bool venue_options(Args& args, wire::Following& out) noexcept {
+    std::string_view history;
+    std::uint64_t generation = 0;
+    const bool allow_unmanaged = args.flag("--allow-unmanaged");
+    if (!args.text("--history", history) ||
+        !args.number<std::uint64_t>("--generation", generation, 1, ~std::uint64_t{0})) {
+        return false;
+    }
+    wire::Following follows;
+    if (!history.empty() && !parse_history(history, follows.venue)) {
+        std::fprintf(stderr,
+                     "--history: expected the 32 hexadecimal digits planckd prints as its "
+                     "history, got '%.*s'\n",
+                     static_cast<int>(history.size()), history.data());
+        return false;
+    }
+    if (generation != 0 && history.empty()) {
+        std::fprintf(stderr, "--generation: needs --history, which is whose generation it is\n");
+        return false;
+    }
+    if (allow_unmanaged && !history.empty()) {
+        std::fprintf(stderr, "--allow-unmanaged: an unmanaged venue has no history, so it "
+                             "cannot be the one --history names\n");
+        return false;
+    }
+    follows.venue.generation = generation;
+    follows.allow_unmanaged = allow_unmanaged;
+    out = follows;
+    return true;
+}
+
 const std::atomic<bool>& stop_on_signal() noexcept {
     struct sigaction action {};
     action.sa_handler = on_stop_signal;

@@ -1,6 +1,6 @@
 # Testing
 
-545 tests. This page says how to run them, what each group proves, and what
+559 tests. This page says how to run them, what each group proves, and what
 is expected of new code.
 
 ## Running
@@ -37,15 +37,15 @@ Each test has a label. `-L` selects by it.
 
 | Label | Count | What it is | Programs |
 |-------|------:|------------|----------|
-| `unit` | 301 | One module at a time, deterministic, fast | `planck_unit_tests`, `planck_apps_tests`, `planck_bench_tests` |
+| `unit` | 306 | One module at a time, deterministic, fast | `planck_unit_tests`, `planck_apps_tests`, `planck_bench_tests` |
 | `property` | 33 | Random runs against an independent model | `planck_property_tests` |
-| `integration` | 177 | More than one thread, or real sockets on loopback | `planck_integration_tests` |
+| `integration` | 186 | More than one thread, or real sockets on loopback | `planck_integration_tests` |
 | `capi` | 21 | The C library, from C++, C and Python | `planck_capi_tests`, `planck_capi_smoke`, two scripts |
 | `e2e` | 9 | The programs as separate processes | `apps_smoke.sh`, `venue_identity_smoke.sh`, `wire_identity_smoke.py`, `instrument_smoke.sh`, `replication_smoke.sh`, `standby_wait_smoke.sh`, `bench_smoke.sh`, `checkpoint_smoke.sh`, `state_audit_smoke.sh` |
 | `tools` | 3 | The scripts and the house rules | `scripts_smoke.sh`, `check_style.py`, `test_tools.py` |
 | `rust` | 1 | The Rust codec in `rust/planck-wire`, run through `cargo test` | `cargo`. Left out where there is none. |
 
-Sanitizer builds run 544, because the Python test of the C library is
+Sanitizer builds run 558, because the Python test of the C library is
 skipped there. So does a machine without Python's `cffi`. A machine
 without `cargo` runs one fewer again.
 
@@ -77,7 +77,7 @@ new case goes in that file, not in either test.
 | `perf_test.cpp` | Histogram buckets and percentiles |
 | `journal_test.cpp` | File format, reader, writer, torn tails, damage in the middle |
 | `credentials_test.cpp` | The clients file: who is permitted, every kind of bad line, limits |
-| `apps_support_test.cpp` | Argument parsing and formatting for the programs |
+| `apps_support_test.cpp` | Argument parsing and formatting for the programs, and the options that say which venue to believe |
 | `bench_test.cpp` | Pacer, send log, stopwatch |
 | `capi_test.cpp` | The C interface, including a random run compared with a shard driven directly |
 
@@ -104,7 +104,7 @@ for ever on a single thread, which no shorter run had hit.
 | `ring_stress_test.cpp` | Two threads, millions of messages, every one delivered once and in order, for several ring sizes |
 | `shard_thread_test.cpp` | A shard on its own thread through a long random run, with a `FeedAuditor` checking every message |
 | `gateway_test.cpp` | Login and who is let in, which venue a client expects and when it is turned away for it, sessions that outlive connections, cancel on disconnect, heartbeats and silence, numbered reports and their recovery, orders sent twice, routing, rejects, protocol violations, connection limits, all over real TCP |
-| `feed_test.cpp` | Sequencing, batching, heartbeats, gaps, retransmission, giving up, and a book rebuilt across a real socket |
+| `feed_test.cpp` | Sequencing, batching, heartbeats, gaps, retransmission, giving up, a book rebuilt across a real socket, and which venue a receiver believes: on the feed, in a snapshot, in a replay, and when the venue starts again |
 | `full_stack_test.cpp` | Shard, gateway and publisher threads together, with clients on TCP and a subscriber on UDP |
 | `journal_thread_test.cpp` | Shard on one thread and recorder on another: every command reaches the file, in order. A shard told to stop while its journal ring is full still journals its last command |
 
@@ -159,7 +159,7 @@ at a time in a private copy of the repository, rebuilds, and confirms that
 a test fails.
 
 ```bash
-tools/seeded_bugs.py                # all 378, about three hours on two CPUs
+tools/seeded_bugs.py                # all 394, about three hours on two CPUs
 tools/seeded_bugs.py --only capi    # the ones whose label matches
 tools/seeded_bugs.py --list
 ```
@@ -181,7 +181,7 @@ the bug back. `tools_selftest` checks on every test run that each entry's
 pattern still occurs exactly once in the source, so the catalogue cannot
 silently rot.
 
-The catalogue is lopsided: 39 of its 378 entries are in `capi/` and `bench/`,
+The catalogue is lopsided: 39 of its 394 entries are in `capi/` and `bench/`,
 12 are from the session work in `gateway/`, 24 are for cancel on disconnect
 15 for heartbeats and silence and 37 for report recovery and repeated
 orders (W-51). Backfilling the older modules is open work.

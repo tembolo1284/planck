@@ -29,6 +29,8 @@ Status Receiver::init(const ReceiverConfig& config) noexcept {
     server_ = config.retransmit_server;
     recovery_server_ = config.recovery_server;
     stream_id_ = config.stream_id;
+    from_start_ = config.from_start;
+    follows_ = config.follows;
     expected_ = config.from_start ? 1 : 0;
     gap_end_ = 0;
     live_ = std::move(live);
@@ -50,6 +52,11 @@ bool Receiver::accept(std::span<const std::byte> datagram, wire::PacketHeader& h
     if (header.version != wire::kProtocolVersion || header.stream_id != stream_id_ ||
         header.reserved != 0 || header.sequence == 0) {
         ++stats_.ignored;
+        return false;
+    }
+    // Before anything in it is believed, the sequence numbers included: a
+    // venue that is not the one followed must not be able to open a gap.
+    if (!believes(header.venue, header.epoch)) {
         return false;
     }
     ++stats_.datagrams;
@@ -85,6 +92,67 @@ bool Receiver::accept(std::span<const std::byte> datagram, wire::PacketHeader& h
         return false;
     }
     return true;
+}
+
+bool Receiver::refused_venue(wire::Verdict verdict) noexcept {
+    switch (verdict) {
+        case wire::Verdict::Same:
+        case wire::Verdict::First:
+        case wire::Verdict::Newer:
+            return false;
+        case wire::Verdict::WrongHistory:
+            ++stats_.wrong_venue;
+            break;
+        case wire::Verdict::Stale:
+            ++stats_.stale_venue;
+            break;
+        case wire::Verdict::Twin:
+            ++stats_.twin_venue;
+            break;
+        case wire::Verdict::Unmanaged:
+            ++stats_.unmanaged_venue;
+            break;
+    }
+    return true;
+}
+
+bool Receiver::believes(const wire::VenueId& venue, std::uint64_t epoch) noexcept {
+    const wire::Verdict verdict = follows_.take(venue, epoch);
+    if (refused_venue(verdict)) {
+        return false;
+    }
+    if (verdict == wire::Verdict::Newer) {
+        begin_again();
+    }
+    return true;
+}
+
+void Receiver::begin_again() noexcept {
+    ++stats_.venue_restarts;
+    // Whatever the recovery service was saying, it was about the stream of
+    // the generation before. So was the place kept in that stream.
+    tcp_.close();
+    link_ = Link::Down;
+    part_ = Part::Begin;
+    replay_messages_ = kReplayMessages;
+    retry_at_ns_ = 0;
+    gap_end_ = 0;
+    requests_unanswered_ = 0;
+    last_request_ns_ = 0;
+    if (recovery_server_.port == 0) {
+        // Nobody to ask for the new books, and no way to tell the handler
+        // that its own are those of a venue that is gone. Carry on from the
+        // new stream and say so for good.
+        expected_ = from_start_ ? 1 : 0;
+        broken_ = true;
+        return;
+    }
+    // Begin as a late subscriber does: with a snapshot.
+    expected_ = 0;
+    if (!stale_) {
+        stale_ = true;
+        ++stats_.stale_periods;
+    }
 }
 
 void Receiver::made_progress() noexcept {
@@ -151,6 +219,26 @@ void Receiver::become_stale() noexcept {
     stale_ = true;
     retry_at_ns_ = 0;
     ++stats_.stale_periods;
+}
+
+bool Receiver::believes_answer(const wire::VenueId& venue, std::uint64_t epoch) noexcept {
+    const wire::Verdict verdict = follows_.take(venue, epoch);
+    if (refused_venue(verdict)) {
+        // Asking again at once will not help: only a service that is put
+        // right, or the venue it belongs to going away, changes the answer.
+        recovery_failed(kRecoveryOtherVenue);
+        return false;
+    }
+    if (verdict == wire::Verdict::Newer) {
+        // The service is of a later generation than the stream heard so
+        // far. What was asked of it was asked about the old stream, so this
+        // answer is not the one wanted. Hang up and begin again: the next
+        // thing asked for is a snapshot, and its venue is then the one
+        // followed.
+        begin_again();
+        return false;
+    }
+    return true;
 }
 
 void Receiver::recovery_failed(core::Nanos retry_in) noexcept {
@@ -293,6 +381,9 @@ Receiver::Take Receiver::take_begin(const wire::Frame& frame, std::uint64_t& seq
             recovery_failed(kRecoveryRetry);
             return Take::Stop;
         }
+        if (!believes_answer(begin.venue, begin.epoch)) {
+            return Take::Stop;
+        }
         answer_sequence_ = begin.last_sequence;
         answer_left_ = begin.orders;
         part_ = (begin.orders == 0) ? Part::End : Part::Body;
@@ -300,8 +391,14 @@ Receiver::Take Receiver::take_begin(const wire::Frame& frame, std::uint64_t& seq
         return Take::Deliver;
     }
     wire::ReplayBegin begin;
-    if (!ok(wire::decode(frame.bytes, begin)) || begin.stream_id != stream_id_ ||
-        begin.first_sequence != expected_ || begin.count == 0) {
+    if (!ok(wire::decode(frame.bytes, begin)) || begin.stream_id != stream_id_) {
+        recovery_failed(kRecoveryRetry);
+        return Take::Stop;
+    }
+    if (!believes_answer(begin.venue, begin.epoch)) {
+        return Take::Stop;
+    }
+    if (begin.first_sequence != expected_ || begin.count == 0) {
         recovery_failed(kRecoveryRetry);
         return Take::Stop;
     }

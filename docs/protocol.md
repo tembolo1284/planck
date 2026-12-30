@@ -15,8 +15,10 @@ and offset given here.
   its `venue.identity`, and the epoch beside it is the one `planckd` prints
   when it starts. An unmanaged venue sends an all-zero `VenueId`, and an
   epoch that still names its start. The venue checks what a client says it
-  expects when it logs in: "Which venue" below. The programs in `apps/` do
-  not check what the venue says yet (the rest of step V2b there).
+  expects when it logs in: "Which venue" below. A feed subscriber checks
+  what the venue says: "Which venue a subscriber believes" below.
+  `feed::Receiver` does. `planck-mdtap` is built on it and has no options
+  for it yet, and `planck-client` does not check yet.
 - Every integer is little-endian. There is no padding inside a message.
 - Reserved bytes must be zero when sent. The venue rejects a client message
   whose reserved bytes are not zero.
@@ -561,6 +563,33 @@ numbered `last_sequence` and before the next.
 **Until you have a snapshot and are applying the feed after it with no
 gap, your book is stale.** Say so to whatever uses it. A book that is
 quietly wrong is the failure this exists to prevent.
+
+### Which venue a subscriber believes
+
+Anyone can send a datagram to a group, and a venue that was replaced may
+still be sending. So a subscriber follows one venue and one start of it,
+and reads the `venue` and `epoch` of every datagram, and of every
+`SnapshotBegin` and `ReplayBegin`, before anything else in it. These are
+the consumers' rules of [wire_v5.md](wire_v5.md), which exist as one
+function in both codecs (`wire::Following`, `planck_wire::Following`).
+For a subscriber they come to this:
+
+| What arrives | What to do |
+|--------------|------------|
+| The start you follow | Carry on. |
+| Another history, an earlier generation of yours, your generation under another epoch, or an all-zero identity you were not told to allow | Drop it whole and say so. Its sequence numbers mean nothing to you: do not count them towards a gap. |
+| A later generation of your history, on the feed | The venue has started again. Its stream is numbered from 1 again. Forget your place and any gap, follow the new start, and begin as a late subscriber does: stale, then a snapshot. |
+| A later generation, at the head of an answer from the recovery service | The same, and the answer is not the one you wanted: it was asked about the old stream. Hang up, connect again and ask for a snapshot. |
+
+A refused answer from the recovery service leaves you stale. Try again
+after a second: only the service being put right changes it.
+
+`feed::Receiver` does all of this. It counts what it drops in
+`stats().wrong_venue`, `stale_venue`, `twin_venue` and `unmanaged_venue`,
+and restarts in `venue_restarts`. With no recovery service it cannot hand
+its handler new books after a restart, so it carries on from the new
+stream and reports `stale()` from then on (W-140). An unmanaged venue names
+no generation, so its restart cannot be seen (W-139).
 
 ### How a subscriber recovers
 

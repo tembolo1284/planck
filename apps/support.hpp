@@ -13,6 +13,7 @@
 #include <system_error>
 
 #include "planck/net/address.hpp"
+#include "planck/wire/following.hpp"
 
 // Shared by the planck command line programs: argument parsing, a few
 // defaults, and small formatting helpers. None of this is on a hot path.
@@ -108,6 +109,34 @@ struct ShortText {
 
 // "a.b.c.d:port".
 [[nodiscard]] ShortText format_endpoint(net::Endpoint endpoint) noexcept;
+
+// ---- which venue a program listens to (wire version 5) ----
+
+// A history as planckd prints it: 32 hexadecimal digits, the high half
+// first. out is written only on success, and its generation is left alone.
+// All zero is not a history: it is what a venue with none sends.
+[[nodiscard]] bool parse_history(std::string_view text, wire::VenueId& out) noexcept;
+
+// "history=<32 hex digits> generation=N epoch=N", as in planckd's identity
+// line, or "no identity" for an unmanaged venue.
+struct VenueText {
+    std::array<char, 104> chars{};
+    [[nodiscard]] const char* c_str() const noexcept { return chars.data(); }
+};
+[[nodiscard]] VenueText format_venue(const wire::VenueId& venue, std::uint64_t epoch) noexcept;
+
+// Why a venue was not believed, for a person to read. Empty for a verdict
+// that is a yes.
+[[nodiscard]] std::string_view why_refused(wire::Verdict verdict) noexcept;
+
+// The options that tell a program which venue to believe:
+//     --history HEX       only this history, 32 hex digits as planckd prints it
+//     --generation N      the highest generation of it seen so far
+//     --allow-unmanaged   a venue started without --identity is believed too
+// read into what a wire::Following starts from. The epoch that goes with a
+// generation is each program's own option. Prints and returns false if
+// they cannot be used, or not together.
+[[nodiscard]] bool venue_options(Args& args, wire::Following& out) noexcept;
 
 // Arrange for SIGINT and SIGTERM to set a flag instead of killing the
 // process, and return that flag. Safe to call more than once.

@@ -35,6 +35,7 @@ TEST(FullStack, OrdersInFillsOutAndPrintsOnTheFeed) {
     feed::ReceiverConfig receiver_config;
     receiver_config.listen = {net::kLoopback, 0};
     receiver_config.stream_id = 2;
+    receiver_config.follows.allow_unmanaged = true;
     ASSERT_EQ(receiver.init(receiver_config), Status::Ok);
     net::Endpoint feed_address;
     ASSERT_EQ(receiver.local_endpoint(feed_address), Status::Ok);

@@ -369,6 +369,10 @@ int main(int argc, char** argv) {
     config.retransmit_server = retransmit;
     config.recovery_server = recovery;
     config.from_start = from_start;
+    // Wire version 5: the receiver follows one venue and refuses the rest.
+    // Until this program has options to say which, it goes on listening to
+    // a venue with no identity, as it always has.
+    config.follows.allow_unmanaged = true;
     // Static: the receive path keeps a datagram-sized buffer on the stack
     // already, and there is only ever one of these.
     static feed::Receiver receiver;
