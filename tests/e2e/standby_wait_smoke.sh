@@ -121,7 +121,7 @@ expect venue.log '^standby: without it the venue answers nobody ' \
     "the venue does not say what happens with no standby"
 
 printf 'sell 1 10 1000\nwait 300000\n' |
-    "$bin/planck-client" --connect "127.0.0.1:$order_port" --client-id 1 \
+    "$bin/planck-client" --allow-unmanaged --connect "127.0.0.1:$order_port" --client-id 1 \
     > "$work/maker.log" 2>&1 &
 maker_pid=$!
 # The order is taken and recorded. Nobody hears of it.
@@ -134,7 +134,7 @@ start_standby standby.log "$work/standby"
 wait_for maker.log '^accepted client_order_id=1 '
 
 printf 'buy 1 4 1000\n' |
-    "$bin/planck-client" --connect "127.0.0.1:$order_port" --client-id 2 \
+    "$bin/planck-client" --allow-unmanaged --connect "127.0.0.1:$order_port" --client-id 2 \
     > "$work/taker.log" 2>&1 || fail "the taker exited with an error"
 wait_for maker.log '^executed .* qty=4 price=1000 leaves=6 maker '
 wait_for venue.log '^stats replication following=1 .* behind=0 unsynced=0 .* alone=0 went_alone=0 '
@@ -144,7 +144,7 @@ wait_for venue.log '^stats replication following=1 .* behind=0 unsynced=0 .* alo
 # Frozen, not gone: the link stays up and the standby takes nothing in.
 kill -STOP "$standby_pid"
 printf 'buy 1 1 1000\nwait 300000\n' |
-    "$bin/planck-client" --connect "127.0.0.1:$order_port" --client-id 2 \
+    "$bin/planck-client" --allow-unmanaged --connect "127.0.0.1:$order_port" --client-id 2 \
     > "$work/taker2.log" 2>&1 &
 taker_pid=$!
 wait_for venue.log '^stats replication following=1 .* behind=[1-9]'
@@ -173,7 +173,7 @@ start_venue venue2.log "$work/standby"
 maker_order="$(sed -n 's/^accepted client_order_id=1 order_id=\([0-9]*\) .*/\1/p' \
     "$work/maker.log")"
 [ -n "$maker_order" ] || fail "could not find the maker's order id"
-"$bin/planck-client" --connect "127.0.0.1:$order_port" --client-id 1 --next-report 1 \
+"$bin/planck-client" --allow-unmanaged --connect "127.0.0.1:$order_port" --client-id 1 --next-report 1 \
     < /dev/null > "$work/maker2.log" 2>&1 || fail "the maker could not log in to the promoted venue"
 expect maker2.log "^earlier #1: accepted client_order_id=1 order_id=$maker_order " \
     "the promoted venue does not know an order its client was told of"
@@ -190,7 +190,7 @@ stop_venue
 venue_pid=$!
 wait_for venue3.log '^ready$'
 printf 'sell 1 10 1000\nwait 300000\n' |
-    "$bin/planck-client" --connect "127.0.0.1:$order_port" --client-id 1 \
+    "$bin/planck-client" --allow-unmanaged --connect "127.0.0.1:$order_port" --client-id 1 \
     > "$work/maker3.log" 2>&1 &
 maker_pid=$!
 # It has two seconds to live. Give it twenty to be found dead.
@@ -221,7 +221,7 @@ start_venue venue4.log "$work/patient" --replicate "127.0.0.1:$replicate_port" \
 expect venue4.log '^standby: after 300 ms without it the venue goes on alone$' \
     "the venue does not say how long it waits for its standby"
 printf 'sell 1 10 1000\nwait 300000\n' |
-    "$bin/planck-client" --connect "127.0.0.1:$order_port" --client-id 1 \
+    "$bin/planck-client" --allow-unmanaged --connect "127.0.0.1:$order_port" --client-id 1 \
     > "$work/maker4.log" 2>&1 &
 maker_pid=$!
 wait_for maker4.log '^accepted client_order_id=1 '
@@ -233,7 +233,7 @@ start_standby standby4.log "$work/standby4"
 wait_for venue4.log 'the standby has caught up\. Answers wait for it again'
 wait_for venue4.log '^stats replication following=1 .* behind=0 .* alone=0 went_alone=1 rejoined=1$'
 printf 'buy 1 4 1000\n' |
-    "$bin/planck-client" --connect "127.0.0.1:$order_port" --client-id 2 \
+    "$bin/planck-client" --allow-unmanaged --connect "127.0.0.1:$order_port" --client-id 2 \
     > "$work/taker4.log" 2>&1 || fail "the taker exited with an error"
 wait_for maker4.log '^executed .* qty=4 price=1000 leaves=6 maker '
 for _ in $(seq 1 100); do

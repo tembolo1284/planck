@@ -17,7 +17,8 @@ and offset given here.
   epoch that still names its start. The venue checks what a client says it
   expects when it logs in: "Which venue" below. A feed subscriber checks
   what the venue says: "Which venue a subscriber believes" below.
-  `planck-mdtap` does. `planck-client` does not yet.
+  `planck-mdtap` does. A client checks the venue that answers its login,
+  and `planck-client` does: "Which venue" below.
 - Every integer is little-endian. There is no padding inside a message.
 - Reserved bytes must be zero when sent. The venue rejects a client message
   whose reserved bytes are not zero.
@@ -110,6 +111,16 @@ that knows of a venue this one is not.
   ask for its reports from 1, or send 0. The new generation beside the
   epoch of the one before is exactly what a twin looks like, and is
   refused as one.
+- **The client judges the answer too.** `LoginAccepted` names the venue
+  and the start that answered. A client reads `venue` and `epoch` before
+  anything else in it, by the consumers' rules of [wire_v5.md](wire_v5.md)
+  (`wire::Following`): another history, an earlier generation than it has
+  seen, its generation under another epoch, and an all-zero identity it
+  was not told to allow are each a venue not to trade with. The venue's
+  own check comes first, but only a venue that checks makes it, and the
+  venue a client must not trade with may be one that does not. A client
+  that refuses sends a `Logout` and no order. `planck-client` does this
+  (S-48).
 
 ### Heartbeats and silence
 

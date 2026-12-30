@@ -9,7 +9,7 @@
 #
 # To type at a client yourself afterwards:
 #   build/gcc-release/apps/planckd &
-#   build/gcc-release/apps/planck-client --client-id 1
+#   build/gcc-release/apps/planck-client --client-id 1 --allow-unmanaged
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -55,7 +55,7 @@ wait_for "$work/tap" "^listening"
 
 # The maker offers 10 at 1000 and 5 more at 1001, then waits to hear them trade.
 printf 'sell 1 10 1000\nsell 1 5 1001\nwait 1500\n' |
-    "$bin/planck-client" --connect "127.0.0.1:$base" --client-id 1 > "$work/maker" 2>&1 &
+    "$bin/planck-client" --allow-unmanaged --connect "127.0.0.1:$base" --client-id 1 > "$work/maker" 2>&1 &
 maker=$!
 pids+=("$maker")
 wait_for "$work/maker" "client_order_id=2"
@@ -63,7 +63,7 @@ wait_for "$work/maker" "client_order_id=2"
 # The taker buys 12 at up to 1001: all 10 at 1000, then 2 of the 5 at 1001.
 # Then it bids 3 at 990, which rests, and thinks better of it.
 printf 'buy 1 12 1001 ioc\nbuy 1 3 990\ncancel last\n' |
-    "$bin/planck-client" --connect "127.0.0.1:$base" --client-id 2 > "$work/taker" 2>&1
+    "$bin/planck-client" --allow-unmanaged --connect "127.0.0.1:$base" --client-id 2 > "$work/taker" 2>&1
 
 wait "$maker" || true
 wait_for "$work/tap" "^summary"

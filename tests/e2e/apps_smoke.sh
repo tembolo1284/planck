@@ -101,7 +101,7 @@ wait_for tap.log '^listening for stream 1 '
 
 # The maker rests an order and stays connected to hear it trade.
 printf 'sell 1 10 1000\nwait 300000\n' |
-    "$bin/planck-client" --connect "127.0.0.1:$order_port" --client-id 1 --token 1001 \
+    "$bin/planck-client" --allow-unmanaged --connect "127.0.0.1:$order_port" --client-id 1 --token 1001 \
     > "$work/maker.log" 2>&1 &
 maker_pid=$!
 wait_for maker.log '^accepted client_order_id=1 '
@@ -109,7 +109,7 @@ wait_for maker.log '^accepted client_order_id=1 '
 # The taker trades with it, rests an order of its own and cancels that, is
 # refused twice, rests an order in the other shard's symbol, and leaves.
 printf 'buy 1 4 1000\nbuy 1 3 990\ncancel last\nbuy 9 1 1000\nbuy 1 1 999999\nsell 2 5 500\n' |
-    "$bin/planck-client" --connect "127.0.0.1:$order_port" --client-id 2 --token 2002 \
+    "$bin/planck-client" --allow-unmanaged --connect "127.0.0.1:$order_port" --client-id 2 --token 2002 \
     > "$work/taker.log" 2>&1 || fail "the taker exited with an error"
 
 expect taker.log '^logged in client_id=2 ' "the taker never logged in"
@@ -191,17 +191,17 @@ expect left.log '^2 delete symbol=2 ' "the order of a client that left is still 
 
 # A second login under an id that is in use is refused.
 printf 'ping\n' |
-    "$bin/planck-client" --connect "127.0.0.1:$order_port" --client-id 1 --token 1001 \
+    "$bin/planck-client" --allow-unmanaged --connect "127.0.0.1:$order_port" --client-id 1 --token 1001 \
     > "$work/twin.log" 2>&1 && fail "a duplicate client id was allowed to log in"
 expect twin.log '^login rejected reason=AlreadyLoggedIn$' "the duplicate login got the wrong answer"
 
 # Nor does anyone get in with the wrong token, or with an id that is not listed.
 printf 'buy 1 1 1000\n' |
-    "$bin/planck-client" --connect "127.0.0.1:$order_port" --client-id 3 --token 1001 \
+    "$bin/planck-client" --allow-unmanaged --connect "127.0.0.1:$order_port" --client-id 3 --token 1001 \
     > "$work/thief.log" 2>&1 && fail "a client logged in with another client's token"
 expect thief.log '^login rejected reason=BadCredentials$' "a wrong token got the wrong answer"
 printf 'buy 1 1 1000\n' |
-    "$bin/planck-client" --connect "127.0.0.1:$order_port" --client-id 4 \
+    "$bin/planck-client" --allow-unmanaged --connect "127.0.0.1:$order_port" --client-id 4 \
     > "$work/stranger.log" 2>&1 && fail "a client that is not listed logged in"
 expect stranger.log '^login rejected reason=BadCredentials$' "an unlisted client got the wrong answer"
 
@@ -301,7 +301,7 @@ done
 maker_order="$(sed -n 's/^accepted client_order_id=1 order_id=\([0-9]*\) .*/\1/p' "$work/maker.log")"
 [ -n "$maker_order" ] || fail "could not find the maker's order id"
 printf 'cancel %s\nsell 1 2 1000\nwait 300000\n' "$maker_order" |
-    "$bin/planck-client" --connect "127.0.0.1:$order_port" --client-id 1 --token 1001 \
+    "$bin/planck-client" --allow-unmanaged --connect "127.0.0.1:$order_port" --client-id 1 --token 1001 \
     --next-report 1 > "$work/maker2.log" 2>&1 &
 maker_pid=$!
 wait_for maker2.log '^accepted client_order_id=2 '
@@ -321,7 +321,7 @@ expect maker2.log "^cancel rejected order_id=$maker_order reason=UnknownOrder\$"
 # is told to stay until the venue has been quiet for a second, which is
 # longer than the venue goes between heartbeats: they must not keep it.
 printf 'buy 1 6 1000\n' |
-    timeout 10 "$bin/planck-client" --connect "127.0.0.1:$order_port" --client-id 3 \
+    timeout 10 "$bin/planck-client" --allow-unmanaged --connect "127.0.0.1:$order_port" --client-id 3 \
     --token 3003 --linger 1000 \
     > "$work/after.log" 2>&1 || fail "the client did not leave, or left with an error"
 expect after.log '^executed .* qty=2 price=1000 leaves=4 taker ' \
@@ -353,7 +353,7 @@ expect reborn.log '^9 delete symbol=1 ' "the order of the client that left is st
 left_at="$(sed -n 's/^left at //p' "$work/after.log")"
 [ -n "$left_at" ] || fail "the client did not say where it left off"
 # shellcheck disable=SC2086
-"$bin/planck-client" --connect "127.0.0.1:$order_port" --client-id 3 --token 3003 $left_at \
+"$bin/planck-client" --allow-unmanaged --connect "127.0.0.1:$order_port" --client-id 3 --token 3003 $left_at \
     < /dev/null > "$work/again.log" 2>&1 || fail "the returning client exited with an error"
 expect again.log '^recovering reports 3 to 3$' "the returning client was not offered what it missed"
 expect again.log '^earlier #3: canceled .* qty=4 reason=disconnected ' \
@@ -452,7 +452,7 @@ before="$(sed -n 's/^shard 1 replayed \([0-9]*\) commands.*/\1/p' "$work/venue3.
 # 600 orders in symbol 1 are more than 16 KiB of journal. The client is cut
 # off when the venue stops, so it fails, and that is as it should be.
 for _ in $(seq 1 600); do echo "buy 1 1 990"; done |
-    "$bin/planck-client" --connect "127.0.0.1:$order_port" --client-id 1 --token 1001 \
+    "$bin/planck-client" --allow-unmanaged --connect "127.0.0.1:$order_port" --client-id 1 --token 1001 \
     > "$work/flood.log" 2>&1
 # The venue must stop by itself, and soon.
 for _ in $(seq 1 100); do
@@ -528,7 +528,7 @@ HANG
     # The venue promised to answer only what is on disk, so this order gets
     # no answer, and the venue is gone before the client gives up.
     printf 'buy 1 1 1000\nwait 20000\n' |
-        "$bin/planck-client" --connect "127.0.0.1:$order_port" --client-id 1 \
+        "$bin/planck-client" --allow-unmanaged --connect "127.0.0.1:$order_port" --client-id 1 \
         > "$work/unanswered.log" 2>&1 &
     waiter_pid=$!
     # One second to notice, five more if it cannot stop its threads.

@@ -28,6 +28,7 @@ SHARD = "src/engine/shard.cpp"
 SHARD_HEADER = "include/planck/engine/shard.hpp"
 FOLLOWING = "include/planck/wire/following.hpp"
 RECEIVER = "src/feed/receiver.cpp"
+CLIENT = "apps/planck_client.cpp"
 MDTAP = "apps/planck_mdtap.cpp"
 SUPPORT = "apps/support.cpp"
 CLOSE_TESTS = "Shard|Flows|Seeds|Journal|apps_smoke"
@@ -1628,4 +1629,41 @@ BUGS = [
      "tests": "ParseHistory|VenueOptions",
      "find": "    if (halves[0] == 0 && halves[1] == 0) {\n        return false;\n    }\n",
      "replace": ""},
+
+    # ---- wire v5: an order entry client trades with one venue ----
+    {"label": "v5 client: the answer to a login is believed whoever gives it", "file": CLIENT,
+     "tests": "client_following_smoke",
+     "find": "    if (!wire::accepted(verdict)) {\n        const std::string_view why",
+     "replace": "    if (false && !wire::accepted(verdict)) {\n        const std::string_view why"},
+    {"label": "v5 client: the login does not say which venue is expected", "file": CLIENT,
+     "tests": "client_following_smoke",
+     "find": "    login.known = follows_.venue;\n",
+     "replace": ""},
+    {"label": "v5 client: a client that refuses a venue stays logged in to it", "file": CLIENT,
+     "tests": "client_following_smoke",
+     "find": "    if (refused_venue_) {",
+     "replace": "    if (refused_venue_ && logged_in_) {"},
+    {"label": "v5 client: --epoch is not taken for the epoch of the start", "file": CLIENT,
+     "tests": "client_following_smoke",
+     "find": "    follows.epoch = epoch;\n",
+     "replace": ""},
+    {"label": "v5 client: the options are read and not used", "file": CLIENT,
+     "tests": "client_following_smoke",
+     "find": "          follows_(follows) {}",
+     "replace": "          follows_(follows.allow_unmanaged ? follows : wire::Following{}) {}"},
+    {"label": "v5 client: a refusal by the venue is not explained", "file": CLIENT,
+     "tests": "client_following_smoke",
+     "find": "                turned_away(m.reason);\n",
+     "replace": "                if (m.reason == wire::LoginRejectReason::BadSequence) {\n"
+                "                    turned_away(m.reason);\n                }\n"},
+    {"label": "v5 client: the client leaves without saying which generation", "file": CLIENT,
+     "tests": "client_following_smoke",
+     "find": "static_cast<unsigned long long>(follows_.venue.generation));\n        }\n"
+             "        std::printf(\"\\n\");",
+     "replace": "static_cast<unsigned long long>(follows_.venue.generation + 1));\n        }\n"
+                "        std::printf(\"\\n\");"},
+    {"label": "v5 client: the venue is not named at login", "file": CLIENT,
+     "tests": "client_following_smoke",
+     "find": "    if (accepted.venue.managed()) {\n        std::printf(\"venue %s\\n\"",
+     "replace": "    if (!accepted.venue.managed()) {\n        std::printf(\"venue %s\\n\""},
 ]

@@ -1,6 +1,6 @@
 # Testing
 
-560 tests. This page says how to run them, what each group proves, and what
+561 tests. This page says how to run them, what each group proves, and what
 is expected of new code.
 
 ## Running
@@ -41,11 +41,11 @@ Each test has a label. `-L` selects by it.
 | `property` | 33 | Random runs against an independent model | `planck_property_tests` |
 | `integration` | 186 | More than one thread, or real sockets on loopback | `planck_integration_tests` |
 | `capi` | 21 | The C library, from C++, C and Python | `planck_capi_tests`, `planck_capi_smoke`, two scripts |
-| `e2e` | 10 | The programs as separate processes | `apps_smoke.sh`, `venue_identity_smoke.sh`, `wire_identity_smoke.py`, `feed_following_smoke.py`, `instrument_smoke.sh`, `replication_smoke.sh`, `standby_wait_smoke.sh`, `bench_smoke.sh`, `checkpoint_smoke.sh`, `state_audit_smoke.sh` |
+| `e2e` | 11 | The programs as separate processes | `apps_smoke.sh`, `venue_identity_smoke.sh`, `wire_identity_smoke.py`, `feed_following_smoke.py`, `client_following_smoke.py`, `instrument_smoke.sh`, `replication_smoke.sh`, `standby_wait_smoke.sh`, `bench_smoke.sh`, `checkpoint_smoke.sh`, `state_audit_smoke.sh` |
 | `tools` | 3 | The scripts and the house rules | `scripts_smoke.sh`, `check_style.py`, `test_tools.py` |
 | `rust` | 1 | The Rust codec in `rust/planck-wire`, run through `cargo test` | `cargo`. Left out where there is none. |
 
-Sanitizer builds run 559, because the Python test of the C library is
+Sanitizer builds run 560, because the Python test of the C library is
 skipped there. So does a machine without Python's `cffi`. A machine
 without `cargo` runs one fewer again.
 
@@ -133,6 +133,20 @@ expect that meet something else, with the one-shot `--snapshot` and
 `--replay-from`, and with a tap that meets an unmanaged venue it was not
 told to allow.
 
+`client_following_smoke.py` does it for order entry. `planck-client`
+trades with a real `planckd` that has an identity, says which venue it
+logged in to, and prints the options that hold the next client to that
+start. Given them back it is sent its earlier reports. Told to expect
+another history, a later generation or a twin, it must be turned away by
+the venue, say what that means and send no order. After the venue is
+resumed the same options must still be good. The script then plays a
+venue that lets anybody in, and answers the login as the venue that was
+replaced, a twin, another history and a venue with no identity: the
+client must refuse each by its own judgement, log out and send nothing,
+which the script checks by reading every byte the client sends. Last, a
+venue with no identity is traded with only when the client is told to
+allow one.
+
 `apps_smoke.sh` starts `planckd`, trades through it with `planck-client`,
 watches the feed with `planck-mdtap`, kills the venue with `kill -9`,
 restarts it from the journal and checks that the feed carried over and that
@@ -172,7 +186,7 @@ at a time in a private copy of the repository, rebuilds, and confirms that
 a test fails.
 
 ```bash
-tools/seeded_bugs.py                # all 401, about three hours on two CPUs
+tools/seeded_bugs.py                # all 409, about three hours on two CPUs
 tools/seeded_bugs.py --only capi    # the ones whose label matches
 tools/seeded_bugs.py --list
 ```
@@ -194,7 +208,7 @@ the bug back. `tools_selftest` checks on every test run that each entry's
 pattern still occurs exactly once in the source, so the catalogue cannot
 silently rot.
 
-The catalogue is lopsided: 39 of its 401 entries are in `capi/` and `bench/`,
+The catalogue is lopsided: 39 of its 409 entries are in `capi/` and `bench/`,
 12 are from the session work in `gateway/`, 24 are for cancel on disconnect
 15 for heartbeats and silence and 37 for report recovery and repeated
 orders (W-51). Backfilling the older modules is open work.

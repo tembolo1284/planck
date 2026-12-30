@@ -48,6 +48,18 @@ constexpr char kUsage[] =
     "  --linger MS             after the input ends, keep listening until the venue\n"
     "                          has been quiet this long      (200)\n"
     "\n"
+    "Which venue to trade with. Without these it is whichever venue answers,\n"
+    "as long as it has an identity:\n"
+    "  --history HEX           only the venue of this history: the 32 hex digits\n"
+    "                          planckd prints in its identity line\n"
+    "  --generation N          the highest generation of it seen so far. An earlier\n"
+    "                          one is a venue that was replaced. With --epoch, the\n"
+    "                          same generation under another epoch is a second\n"
+    "                          venue started from a copy of the first one's files.\n"
+    "  --allow-unmanaged       trade with a venue started without --identity\n"
+    "A client that is turned away, or turns the venue away, sends no orders.\n"
+    "On the way out the client prints all of these as it leaves them.\n"
+    "\n"
     "Commands, one per line on standard input:\n";
 
 constexpr char kCommands[] =
@@ -110,12 +122,13 @@ std::string_view text_of(wire::CancelReason reason) noexcept {
 class Client {
 public:
     Client(std::uint32_t client_id, std::uint64_t token, std::uint64_t linger_ms,
-           std::uint64_t epoch, std::uint64_t next_report) noexcept
+           std::uint64_t epoch, std::uint64_t next_report, const wire::Following& follows) noexcept
         : client_id_(client_id),
           token_(token),
           linger_ns_(linger_ms * kNanosPerMilli),
           epoch_(epoch),
-          next_report_(next_report) {}
+          next_report_(next_report),
+          follows_(follows) {}
 
     [[nodiscard]] int run(net::Endpoint server, const std::atomic<bool>& stop) noexcept;
 
@@ -132,6 +145,9 @@ private:
     [[nodiscard]] bool receive() noexcept;
     void print(const wire::Frame& frame) noexcept;
     void logged_in(const wire::LoginAccepted& accepted) noexcept;
+    // The venue turned this client away. For the three reasons that are
+    // about which venue it is, say what that means.
+    void turned_away(wire::LoginRejectReason reason) const noexcept;
     void answered(Awaiting what) noexcept;
 
     // Read from standard input into the line buffer.
@@ -154,6 +170,12 @@ private:
     std::uint64_t epoch_;
     std::uint64_t next_report_;
     std::uint64_t live_from_ = 0;
+    // Which venue to trade with (wire version 5). Before login it is what
+    // the user said to expect: the venue is told as much in the login, and
+    // its answer is judged against it. After, it is the start logged in to.
+    wire::Following follows_;
+    // The venue let this client in, and the client will not have the venue.
+    bool refused_venue_ = false;
     bool logged_in_ = false;
     Awaiting awaiting_ = Awaiting::Nothing;
     std::uint64_t sent_at_ = 0;        // when the request being awaited went out
@@ -215,9 +237,54 @@ void Client::answered(Awaiting what) noexcept {
     }
 }
 
+void Client::turned_away(wire::LoginRejectReason reason) const noexcept {
+    const auto u64 = [](std::uint64_t v) { return static_cast<unsigned long long>(v); };
+    switch (reason) {
+        case wire::LoginRejectReason::WrongVenue:
+            std::fprintf(stderr, "planck-client: this venue is not the history --history "
+                                 "names, or it has no identity at all\n");
+            return;
+        case wire::LoginRejectReason::StaleVenue:
+            std::fprintf(stderr,
+                         "planck-client: this venue is an earlier generation than %llu. It has "
+                         "been replaced, and should not be trading\n",
+                         u64(follows_.venue.generation));
+            return;
+        case wire::LoginRejectReason::TwinVenue:
+            std::fprintf(stderr,
+                         "planck-client: this venue is generation %llu under another epoch than "
+                         "%llu. Two venues were started from one copy of the files\n",
+                         u64(follows_.venue.generation), u64(epoch_));
+            return;
+        case wire::LoginRejectReason::BadCredentials:
+        case wire::LoginRejectReason::AlreadyLoggedIn:
+        case wire::LoginRejectReason::UnsupportedVersion:
+        case wire::LoginRejectReason::ServerFull:
+        case wire::LoginRejectReason::BadSequence:
+            return;
+    }
+}
+
 void Client::logged_in(const wire::LoginAccepted& accepted) noexcept {
     const auto u64 = [](std::uint64_t v) { return static_cast<unsigned long long>(v); };
+    // Before anything else in the answer is believed. A venue checks what a
+    // client says it expects, but a venue that is not the right one may not
+    // be one that checks.
+    const wire::Verdict verdict = follows_.take(accepted.venue, accepted.epoch);
+    if (!wire::accepted(verdict)) {
+        const std::string_view why = apps::why_refused(verdict);
+        std::fprintf(stderr, "planck-client: not trading with this venue. It answered with %s: "
+                             "%.*s\n",
+                     apps::format_venue(accepted.venue, accepted.epoch).c_str(),
+                     static_cast<int>(why.size()), why.data());
+        refused_venue_ = true;
+        failed_ = true;
+        return;
+    }
     std::printf("logged in client_id=%u session=%u\n", client_id_, accepted.session_id);
+    if (accepted.venue.managed()) {
+        std::printf("venue %s\n", apps::format_venue(accepted.venue, accepted.epoch).c_str());
+    }
     if (next_report_ != 0 && epoch_ != 0 && epoch_ != accepted.epoch) {
         std::printf("the venue has restarted since epoch %llu: its report numbers start again, "
                     "and whatever this client had resting was cancelled\n",
@@ -269,6 +336,7 @@ void Client::print(const wire::Frame& frame) noexcept {
                 const std::string_view reason = text_of(m.reason);
                 std::printf("login rejected reason=%.*s\n", static_cast<int>(reason.size()),
                             reason.data());
+                turned_away(m.reason);
                 failed_ = true;
             }
             break;
@@ -546,6 +614,9 @@ int Client::run(net::Endpoint server, const std::atomic<bool>& stop) noexcept {
     login.token = token_;
     login.epoch = epoch_;
     login.next_report = next_report_;
+    // The history expected and the highest generation of it seen, so that a
+    // venue that is neither can say so itself. All zero names no venue.
+    login.known = follows_.venue;
     if (!send(login, Awaiting::Login)) {
         return kFailed;
     }
@@ -594,14 +665,26 @@ int Client::run(net::Endpoint server, const std::atomic<bool>& stop) noexcept {
             read_input();
         }
     }
+    if (refused_venue_) {
+        // The venue thinks this client is logged in. Tell it otherwise.
+        static_cast<void>(send(wire::Logout{}, Awaiting::Nothing));
+    }
     if (failed_) {
         return kFailed;
     }
     if (logged_in_) {
-        // What to start the next one with to miss nothing.
-        std::printf("left at --epoch %llu --next-report %llu\n",
+        // What to start the next one with to miss nothing, and to be turned
+        // away by a venue that is not this one or has been replaced.
+        std::printf("left at --epoch %llu --next-report %llu",
                     static_cast<unsigned long long>(epoch_),
                     static_cast<unsigned long long>(next_report_));
+        if (follows_.venue.managed()) {
+            std::printf(" --history %016llx%016llx --generation %llu",
+                        static_cast<unsigned long long>(follows_.venue.history_high),
+                        static_cast<unsigned long long>(follows_.venue.history_low),
+                        static_cast<unsigned long long>(follows_.venue.generation));
+        }
+        std::printf("\n");
     }
     // Leave politely. If this fails the venue notices the close anyway.
     static_cast<void>(send(wire::Logout{}, Awaiting::Nothing));
@@ -625,16 +708,21 @@ int main(int argc, char** argv) {
     std::uint64_t linger_ms = 200;
     std::uint64_t epoch = 0;
     std::uint64_t next_report = 0;
+    wire::Following follows;
     if (!args.endpoint("--connect", server) ||
         !args.number<std::uint32_t>("--client-id", client_id, 1, 0xFFFFU) ||
         !args.number<std::uint64_t>("--token", token, 0, ~std::uint64_t{0}) ||
         !args.number<std::uint64_t>("--epoch", epoch, 0, ~std::uint64_t{0}) ||
         !args.number<std::uint64_t>("--next-report", next_report, 0, ~std::uint64_t{0}) ||
-        !args.number<std::uint64_t>("--linger", linger_ms, 0, 600'000) || !args.finish()) {
+        !args.number<std::uint64_t>("--linger", linger_ms, 0, 600'000) ||
+        !apps::venue_options(args, follows) || !args.finish()) {
         return kBadUsage;
     }
+    // --epoch names the run the report numbers were counted in, and that is
+    // the same number that names one start of a generation.
+    follows.epoch = epoch;
 
     // Too big for comfort on the stack, and there is only ever one.
-    static Client client(client_id, token, linger_ms, epoch, next_report);
+    static Client client(client_id, token, linger_ms, epoch, next_report, follows);
     return client.run(server, apps::stop_on_signal());
 }

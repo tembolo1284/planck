@@ -103,12 +103,12 @@ wait_for standby.log '^following from shard=1 '
 # The maker rests an order and stays. The taker trades with part of it,
 # rests an order in the other shard's symbol, and leaves.
 printf 'sell 1 10 1000\nwait 300000\n' |
-    "$bin/planck-client" --connect "127.0.0.1:$order_port" --client-id 1 \
+    "$bin/planck-client" --allow-unmanaged --connect "127.0.0.1:$order_port" --client-id 1 \
     > "$work/maker.log" 2>&1 &
 maker_pid=$!
 wait_for maker.log '^accepted client_order_id=1 '
 printf 'buy 1 4 1000\nsell 2 5 500\n' |
-    "$bin/planck-client" --connect "127.0.0.1:$order_port" --client-id 2 \
+    "$bin/planck-client" --allow-unmanaged --connect "127.0.0.1:$order_port" --client-id 2 \
     > "$work/taker.log" 2>&1 || fail "the taker exited with an error"
 wait_for maker.log '^executed .* qty=4 price=1000 leaves=6 maker '
 
@@ -141,7 +141,7 @@ same_journals "$work/primary" "$work/standby" ||
 # One more trade, which the standby never hears of. Replication here is
 # asynchronous: this is what a venue that dies now takes with it.
 printf 'buy 1 1 1000\n' |
-    "$bin/planck-client" --connect "127.0.0.1:$order_port" --client-id 2 \
+    "$bin/planck-client" --allow-unmanaged --connect "127.0.0.1:$order_port" --client-id 2 \
     > "$work/taker2.log" 2>&1 || fail "the second taker exited with an error"
 wait_for maker.log '^executed .* qty=1 price=1000 leaves=5 maker '
 wait_for venue.log '^stats replication following=0 .* behind=[1-9]'
@@ -180,7 +180,7 @@ done
 # started. The last fill is not there: the standby had stopped by then.
 maker_order="$(sed -n 's/^accepted client_order_id=1 order_id=\([0-9]*\) .*/\1/p' "$work/maker.log")"
 [ -n "$maker_order" ] || fail "could not find the maker's order id"
-"$bin/planck-client" --connect "127.0.0.1:$order_port" --client-id 1 --next-report 1 \
+"$bin/planck-client" --allow-unmanaged --connect "127.0.0.1:$order_port" --client-id 1 --next-report 1 \
     < /dev/null > "$work/maker2.log" 2>&1 || fail "the maker could not log in to the promoted venue"
 expect maker2.log '^recovering reports 1 to 3$' "the promoted venue holds nothing for the maker"
 expect maker2.log "^earlier #1: accepted client_order_id=1 order_id=$maker_order " \

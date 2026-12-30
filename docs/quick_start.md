@@ -29,7 +29,7 @@ sudo apt install g++ clang cmake ninja-build python3 python3-cffi
 ./build.sh test --checked
 ```
 
-This configures `build/gcc-checked/`, builds everything and runs 560 tests.
+This configures `build/gcc-checked/`, builds everything and runs 561 tests.
 It should end with `100% tests passed`. "checked" is an optimised build with
 every contract tested at run time, which is the right one for tests.
 
@@ -60,15 +60,19 @@ Three terminals. The paths assume the default release build, which
 build/gcc-release/apps/planckd --feed 127.0.0.1:30001 --stats 5
 
 # terminal 2: a client
-build/gcc-release/apps/planck-client --client-id 1
+build/gcc-release/apps/planck-client --client-id 1 --allow-unmanaged
 sell 1 10 1000
 ```
 
 ```bash
 # terminal 3: another client
-build/gcc-release/apps/planck-client --client-id 2
+build/gcc-release/apps/planck-client --client-id 2 --allow-unmanaged
 buy 1 4 1000
 ```
+
+`--allow-unmanaged` is there because this venue was started without
+`--identity`. A client, like a tap, trades with such a venue only when told
+to. With a venue that has an identity no option is needed.
 
 Client 2 sees its order accepted and executed. Client 1 sees its resting
 order partly filled. When a client leaves, whatever it still has resting is
@@ -96,8 +100,7 @@ To watch the public feed, in a fourth terminal:
 build/gcc-release/apps/planck-mdtap --listen 127.0.0.1:30001 --allow-unmanaged
 ```
 
-`--allow-unmanaged` is there because this venue was started without
-`--identity`, and a tap believes such a venue only when told to. A venue
+It needs `--allow-unmanaged` for the same reason the clients do. A venue
 that has an identity needs no option: the tap follows the first one it
 hears and says which. See "planck-mdtap" in [operations.md](operations.md).
 
@@ -148,7 +151,7 @@ C program needs. `capi/tests/capi_smoke.c` is a complete example, and
 | `build/ holds an old build made without presets` | An older checkout built straight into `build/`. Run `rm -rf build`. |
 | `ninja is not installed or not on PATH` | Install Ninja. The presets use it. |
 | Configure hangs or fails fetching GoogleTest | No network. Install `libgtest-dev`, version 1.14 or later. |
-| 559 tests, not 560 | Python's `cffi` is not installed, or `cargo` is not. Harmless: the test that needs it is left out. |
+| 560 tests, not 561 | Python's `cffi` is not installed, or `cargo` is not. Harmless: the test that needs it is left out. |
 | `FeedMulticast` reported as skipped | This host does not route multicast. Harmless. |
 | `clang-asan` or `clang-tsan` fails to link | Clang's sanitizer runtime is missing. Install `libclang-rt-dev`. |
 | A test fails only when the machine is busy | Tell us. Several such bugs were real (F-04 to F-06 in weaknesses.md). |

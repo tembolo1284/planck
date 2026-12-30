@@ -188,6 +188,14 @@ if(TARGET planckd)
                          ${CMAKE_CURRENT_SOURCE_DIR}/e2e/feed_following_smoke.py
                          $<TARGET_FILE_DIR:planckd>)
         set_tests_properties(feed_following_smoke PROPERTIES LABELS e2e TIMEOUT 180)
+
+        # And the order entry side: planck-client against a real planckd,
+        # and against a venue that lets anybody in.
+        add_test(NAME client_following_smoke
+                 COMMAND ${Python3_EXECUTABLE} -IB
+                         ${CMAKE_CURRENT_SOURCE_DIR}/e2e/client_following_smoke.py
+                         $<TARGET_FILE_DIR:planckd>)
+        set_tests_properties(client_following_smoke PROPERTIES LABELS e2e TIMEOUT 180)
     endif()
 
     add_test(

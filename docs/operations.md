@@ -327,6 +327,12 @@ The first two are the same two the venue warns of, seen from outside. A
 tap cannot tell which twin is the rightful one either: it stays with the
 one it heard first.
 
+`planck-client` is the client that says so at login. Started with the
+`left at` line of an earlier run, it names the history and the generation
+it last traded with, and a venue of an earlier generation gets the first
+warning above. The client itself sends no order to a venue it was turned
+away by, or to one it would not have.
+
 ## When something is stuck
 
 A shard hands its reports to the gateway, its market data to the
@@ -597,6 +603,8 @@ planck-client [--connect ADDRESS:PORT] [--client-id N] [--token N] [--linger MS]
                defaults: 127.0.0.1:9000, 1, 0, 200
               [--epoch N] [--next-report N]
                defaults: 0, 0: ask for nothing from before
+              [--history HEX [--generation N]] [--allow-unmanaged]
+               default: whichever venue answers, if it has an identity
 ```
 
 It numbers its orders from one above the highest id the venue has had from
@@ -609,6 +617,34 @@ reads commands. It does not reconnect by itself (W-101).
 It sends heartbeats by itself, as often as the venue's timeout calls for,
 and gives up if it hears nothing from the venue for twice that timeout.
 `ping` sends one at once. The venue does not answer it.
+
+**Which venue it trades with** (S-48). The client tells the venue what it
+expects, and judges what the venue answers, before it sends an order.
+
+| Option | Meaning |
+|--------|---------|
+| `--history HEX` | Only the venue of this history: the 32 hex digits in `planckd`'s identity line. |
+| `--generation N` | The highest generation of it seen so far. An earlier one is a venue that was replaced. Needs `--history`. |
+| `--epoch N` | Already the run the report numbers were counted in. With `--generation` it is also the epoch of that start: the same generation under another is a twin. |
+| `--allow-unmanaged` | Trade with a venue started without `--identity`. Not with `--history`. |
+
+With none of them the client takes whichever venue answers, as long as it
+has an identity, and prints `venue history=... generation=... epoch=...`
+after `logged in`. A venue started without `--identity` is refused unless
+`--allow-unmanaged` is given.
+
+A venue that is not the one expected turns the client away itself, and
+the client prints `login rejected reason=` with `WrongVenue`, `StaleVenue`
+or `TwinVenue` and a line saying what that means. A venue that lets the
+client in and is still not the one expected, because it does not check,
+is refused by the client: `planck-client: not trading with this venue`
+and the reason, a `Logout`, and nothing else. Either way no order is sent
+and the exit status is 1.
+
+On the way out it prints `left at --epoch E --next-report N --history H
+--generation G`, the last two only for a venue that has an identity.
+Given the whole line back, the next client is let in only by that start
+or a later generation of the same history.
 
 ```
 buy  SYMBOL QTY PRICE [day|ioc|fok]
