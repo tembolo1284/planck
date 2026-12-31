@@ -1737,10 +1737,8 @@ BUGS = [
      "replace": "frame.head.length > sizeof(Ack)) {"},
     {"label": "v5 link: a Hello cut short is read as a whole one", "file": LINK_SENDER,
      "tests": LINK_TESTS,
-     "find": "        Hello hello;\n        if (!unpack(frame, hello)) {\n"
-             "            ++stats_.protocol_errors;\n            drop();\n            return;\n"
-             "        }\n",
-     "replace": ""},
+     "find": "        if (!unpack(frame, hello) || !hello.venue.well_formed() ||",
+     "replace": "        if (!hello.venue.well_formed() ||"},
     {"label": "v5 link: the standby does not say which history its copy is of",
      "file": LINK_RECEIVER, "tests": LINK_TESTS,
      "find": "                hello.venue = follows_.venue;\n",
@@ -1853,4 +1851,67 @@ BUGS = [
      "file": STANDBY, "tests": LINK_SMOKE,
      "find": "all the same, give --allow-unmanaged.\\n\");",
      "replace": "all the same, say so.\\n\");"},
+
+    # ---- wire v5, V3: what the venue makes of its standby ----
+    {"label": "v5 primary: a copy that has followed nothing is turned away", "file": LINK_SENDER,
+     "tests": LINK_TESTS,
+     "find": "    if (!copy.managed()) {\n        // It has followed no venue",
+     "replace": "    if (!copy.managed() && !venue_.managed()) {\n"
+                "        // It has followed no venue"},
+    {"label": "v5 primary: a copy of another history is judged by its generation",
+     "file": LINK_SENDER, "tests": LINK_TESTS,
+     "find": "    if (!copy.same_history(venue_)) {\n        // Another history, or this venue",
+     "replace": "    if (!copy.same_history(venue_) && !venue_.managed()) {\n"
+                "        // Another history, or this venue"},
+    {"label": "v5 primary: the next generation does not count as a later one",
+     "file": LINK_SENDER, "tests": LINK_TESTS,
+     "find": "    if (copy.generation > venue_.generation) {\n        // A copy is made",
+     "replace": "    if (copy.generation > venue_.generation + 1) {\n        // A copy is made"},
+    {"label": "v5 primary: a venue is told it was replaced and does not keep it",
+     "file": LINK_SENDER, "tests": LINK_TESTS,
+     "find": "            stats_.outranked_by = copy.generation;\n",
+     "replace": ""},
+    {"label": "v5 primary: the generation that replaced it is the last named, not the highest",
+     "file": LINK_SENDER, "tests": LINK_TESTS,
+     "find": "        if (copy.generation > stats_.outranked_by) {",
+     "replace": "        if (copy.generation != stats_.outranked_by) {"},
+    {"label": "v5 primary: a copy that follows a twin is fed", "file": LINK_SENDER,
+     "tests": LINK_TESTS,
+     "find": "    if (copy.generation == venue_.generation && epoch != epoch_) {",
+     "replace": "    if (copy.generation == venue_.generation && epoch == 0) {"},
+    {"label": "v5 primary: a copy that follows a twin has replaced this venue",
+     "file": LINK_SENDER, "tests": LINK_TESTS,
+     "find": "        // two is the rightful one, so the copy is not fed and nothing more.\n"
+             "        return Verdict::Twin;",
+     "replace": "        // two is the rightful one, so the copy is not fed and nothing more.\n"
+                "        stats_.outranked_by = copy.generation;\n        return Verdict::Twin;"},
+    {"label": "v5 primary: half a start is judged as a whole one", "file": LINK_SENDER,
+     "tests": LINK_TESTS,
+     "find": "        if (!unpack(frame, hello) || !hello.venue.well_formed() ||\n"
+             "            (hello.venue.managed() && (hello.venue.generation == 0 || "
+             "hello.epoch == 0))) {",
+     "replace": "        if (!unpack(frame, hello)) {"},
+    {"label": "v5 primary: the venue judges its standby and says nothing", "file": LINK_SENDER,
+     "tests": LINK_TESTS,
+     "find": "verdict != Verdict::Go) {\n            leave(verdict, 0);\n            return;",
+     "replace": "verdict != Verdict::Go) {\n            drop();\n            return;"},
+    {"label": "v5 primary: planckd is not told that a standby outranks it",
+     "file": "apps/planckd.cpp", "tests": LINK_SMOKE,
+     "find": "        outranked_by.set(s.outranked_by);",
+     "replace": "        outranked_by.set(0);"},
+    {"label": "v5 primary: a venue that was replaced says so and goes on trading",
+     "file": "apps/planckd.cpp", "tests": LINK_SMOKE,
+     "find": "static_cast<unsigned long long>(options.venue.generation));\n"
+             "            stopped_by_failure = true;\n            break;",
+     "replace": "static_cast<unsigned long long>(options.venue.generation));\n"
+                "            venue->replication.outranked_by.set(0);"},
+    {"label": "v5 primary: planckd does not warn of a standby that follows its twin",
+     "file": "apps/planckd.cpp", "tests": LINK_SMOKE,
+     "find": "    if (standby_twin > watch.standby_twin_told) {",
+     "replace": "    if (standby_twin > watch.standby_twin_told + 1) {"},
+    {"label": "v5 primary: a start that cannot commit its generation goes on",
+     "file": "apps/planckd.cpp", "tests": "identity_first_smoke",
+     "find": "                                options.shards, identity)) {\n            return 1;",
+     "replace": "                                options.shards, identity)) {\n"
+                "            std::fputs(\"planckd: going on\\n\", stderr);"},
 ]

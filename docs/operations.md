@@ -442,9 +442,12 @@ the journal is every order of every client (W-128).
 
 When the primary is lost:
 
-1. **Make sure the primary is down.** Nothing in planck stops it from
-   trading beside the venue you are about to start (W-126). Power it off,
-   or cut it from the network, before anything else.
+1. **Make sure the primary is down.** A venue with an identity stops
+   itself when a standby that has followed a later generation connects to
+   it, and clients and subscribers that have seen the new venue refuse the
+   old one. Until one of them reaches it, it trades beside the venue you
+   are about to start (W-126). Power it off, or cut it from the network,
+   before anything else.
 2. Stop the standby: `kill -TERM`. It syncs, prints `left at` with the
    last record of each shard, and exits 0.
 3. Start `planckd` on the standby's directory, with the same `--shards`,
@@ -543,7 +546,7 @@ real machines has not been measured (W-135).
 | `REFUSED: UnknownShard` | The primary's shards are not the ones this copy was made from. | It is another venue, or the primary was started with other options. |
 | `REFUSED: BadVersion` | The two programs are different builds. | Use the same build for both. |
 | `REFUSED: WrongHistory` | This copy and the primary are not one history: they have different identities, or one has an identity and the other none, or the files here were written by a venue that had none. | Check `--primary`. To follow that primary, start the standby on an empty directory and keep this one aside. |
-| `REFUSED: Stale` | The primary is an earlier generation than this copy has followed. It is a venue that was replaced, most likely the old primary started again after a promotion. | Stop that primary. It should not be trading (W-126). Point the standby at the venue that replaced it. |
+| `REFUSED: Stale` | The primary is an earlier generation than this copy has followed. It is a venue that was replaced, most likely the old primary started again after a promotion. | That primary has been told and stops itself (S-52). Check that it has. Point the standby at the venue that replaced it. |
 | `REFUSED: Twin` | The primary is the generation this copy follows, under another epoch. Two venues were started from one copy of the files, and nothing on the link says which is the rightful one. | Find both, and stop the one that should not be running. |
 | `REFUSED: Unmanaged` | The primary was started without `--identity`, and the standby was not told to allow that. | Give the venue an identity, or the standby `--allow-unmanaged`. |
 
@@ -585,6 +588,33 @@ of what the venue did. It does not carry resting orders over: nothing does.
 | `InvalidArgument` while rebuilding a shard | `--shards`, `--symbols`, `--band-*` or `--orders` differ from the run that wrote it (W-74) | Use the old flags, or move the journal away and start empty |
 | `Unsupported` while rebuilding a shard | The journal is in an older format. This venue reads format 3 only (S-26, S-30). | Move the journal away and start empty |
 | `Protocol` while rebuilding a shard | A bad record with good ones after it (S-13) | Inspect with `planck-replay`. Decide by hand. There is no repair tool. |
+
+**If the venue has been replaced.** A venue started with `--identity` and
+`--replicate` judges every standby that connects by the start its copy
+followed (S-52). If that is a later generation of this venue's own
+history, a venue has since run on a copy of this one's journal: a standby
+was promoted and this is the old primary, come back. `planckd` tells the
+standby `Stale`, prints
+
+```
+planckd: THIS VENUE HAS BEEN REPLACED. A standby has followed generation 6 of this history and this venue is generation 5. The venue is stopping. ...
+```
+
+to stderr, shuts down and exits with status 1, within a tenth of a second
+or so. Do not start it again as a venue. Its journal may hold commands
+the new venue never saw. To make it a standby of the new venue, give
+`planck-standby` an empty directory and keep this one aside: a standby
+started on it is refused if the two journals have parted (`Diverged` or
+`Ahead`).
+
+A standby that follows this venue's own generation under another epoch is
+turned away with `Twin`, and `planckd` prints a `WARNING` and stays up.
+Two venues were started from one copy of the files, and it is for you to
+find the other and decide which one stops.
+
+Anything that can reach the replication port can make these claims
+(W-145). Bind `--replicate` to an address that only the standby's machine
+can reach.
 
 **If the journal fails while running** (disk full or failing), `planckd`
 prints `THE JOURNAL HAS FAILED` to stderr, shuts down and exits with

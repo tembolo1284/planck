@@ -364,9 +364,15 @@ void Sender::handle(const Frame& frame) noexcept {
             return;
         }
         Hello hello;
-        if (!unpack(frame, hello)) {
+        // A copy that names a start names all of it.
+        if (!unpack(frame, hello) || !hello.venue.well_formed() ||
+            (hello.venue.managed() && (hello.venue.generation == 0 || hello.epoch == 0))) {
             ++stats_.protocol_errors;
             drop();
+            return;
+        }
+        if (const Verdict verdict = judge(hello.venue, hello.epoch); verdict != Verdict::Go) {
+            leave(verdict, 0);
             return;
         }
         // Who this is, before anything else: the standby decides whether
@@ -452,6 +458,33 @@ void Sender::place(const Position& position) noexcept {
         state_ = State::Streaming;
         following_.store(true, std::memory_order_release);
     }
+}
+
+Verdict Sender::judge(const wire::VenueId& copy, std::uint64_t epoch) noexcept {
+    if (!copy.managed()) {
+        // It has followed no venue with an identity. Whether it follows
+        // this one is for it to say, once it is told which this is.
+        return Verdict::Go;
+    }
+    if (!copy.same_history(venue_)) {
+        // Another history, or this venue has none to be.
+        return Verdict::WrongHistory;
+    }
+    if (copy.generation > venue_.generation) {
+        // A copy is made from a venue, so a later generation of this
+        // history has run, and this one was replaced. Unlike a client's
+        // word, this is taken: the link is the venue's own.
+        if (copy.generation > stats_.outranked_by) {
+            stats_.outranked_by = copy.generation;
+        }
+        return Verdict::Stale;
+    }
+    if (copy.generation == venue_.generation && epoch != epoch_) {
+        // This generation, started twice. Nothing here says which of the
+        // two is the rightful one, so the copy is not fed and nothing more.
+        return Verdict::Twin;
+    }
+    return Verdict::Go;
 }
 
 void Sender::leave(Verdict verdict, std::uint16_t shard) noexcept {

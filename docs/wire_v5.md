@@ -88,6 +88,8 @@ subscriber can refuse what it does not speak.
    true of `--identity create` and `resume` today for the identity file.
    Version 5 makes the order part of the contract: no listener, no feed
    datagram and no replication link before the new generation is durable.
+   `identity_first_smoke.py` holds a start to it, and a start that cannot
+   commit its generation opens nothing and takes no number (S-52).
 2. **A promotion is a start.** Taking over is `planckd --identity resume`
    on the standby's directory, so the promoted venue has a higher
    generation than the primary it replaces, at that moment. Revised: it
@@ -102,7 +104,11 @@ subscriber can refuse what it does not speak.
 4. **On the replication link the lower generation loses.** A primary that
    meets a standby with a higher generation of its own history is stale. It
    says so and stops, as a venue whose journal fails does (S-37). A standby
-   on another history is turned away and keeps its files.
+   on another history is turned away and keeps its files. Revised: a
+   standby whose copy follows this venue's own generation under another
+   epoch is turned away with `Twin`, and the venue warns its operator and
+   stays up, as it does for a client, because nothing on the link says
+   which of the two is the rightful one (S-52).
 5. **At login the venue checks what the client has seen.** Another history
    is refused with `WrongVenue`. A higher generation than its own is
    refused with `StaleVenue`, with a warning to the operator. The venue
@@ -251,7 +257,7 @@ it accepts, by rule 1.
 |-----:|-------|------|-------|
 | V1 | planck | `VenueId` in the wire types and both codecs, the feed header, login and recovery messages, version 5 fixtures, `planck-wire` 0.5.0 | done. Both codecs speak version 5 with the epoch beside the identity, against the same fixtures. |
 | V2 | planck | The gateway, publisher, recovery service and the programs in `apps/` fill in and check the identity and the epoch, twins included. `planckd` goes on printing, in its startup identity line, the epoch it will put on the wire. faraday runs its drills against this step alone: it needs `planckd`, `planck-state-audit` and `planck-replay`, and does not wait for V4 | V2a done: the venue fills. The gateway names the venue in every `LoginAccepted`, the publisher in every datagram with the epoch beside it, and the recovery service at the head of every snapshot and replay. `planckd` takes all of it from one place, so the epoch in its startup line is the epoch on all three, and an unmanaged venue names one start on all three as well. `wire_identity_smoke.py` reads it off raw sockets. V2b under way: the venue refuses at login as rule 5 says, with `WrongVenue`, `StaleVenue` and `TwinVenue`, and warns its operator of the last two. The same script logs in against a real `planckd` to see each. The consumers' rules are one function in both codecs, `Following`, tested against one file of cases (`planck-wire` 0.5.1). The feed receiver and `planck-mdtap` keep them (S-47), and `feed_following_smoke.py` runs the tap beside a real `planckd` through a restart. `planck-client` tells the venue what it expects and judges the answer (S-48), and `client_following_smoke.py` runs it against a real `planckd` and against a venue that lets anybody in. V2 is done. |
-| V3 | planck | Replication link version 2, the standby keeps the identity, `--identity` with `--replicate`, the generation committed before any port opens | V3a done: the identity store has a standby's mode and `keep()`, which writes the primary's history, generation and epoch durably and refuses another history, an earlier generation and a twin (S-49). V3b done: the link is version 2. Each end sends a 48-byte `Hello`, and the receiver judges the primary by `Following` and keeps its identity before it takes a record (S-50). V3c done: `planckd` allows `--identity` with `--replicate` and tells its standby which start it is, and `planck-standby` keeps that (S-51). `standby_identity_smoke.py` runs both through a restart, a promotion and the old venue's return. Still to do: the primary judges the standby, and one that meets a later generation says so and stops (rule 4 of "What a venue does"), and a test holds a start to committing its generation before any port opens. |
+| V3 | planck | Replication link version 2, the standby keeps the identity, `--identity` with `--replicate`, the generation committed before any port opens | V3a done: the identity store has a standby's mode and `keep()`, which writes the primary's history, generation and epoch durably and refuses another history, an earlier generation and a twin (S-49). V3b done: the link is version 2. Each end sends a 48-byte `Hello`, and the receiver judges the primary by `Following` and keeps its identity before it takes a record (S-50). V3c done: `planckd` allows `--identity` with `--replicate` and tells its standby which start it is, and `planck-standby` keeps that (S-51). `standby_identity_smoke.py` runs both through a restart, a promotion and the old venue's return. V3d done, and V3 with it: the venue judges the standby by the start its copy names. Another history and a twin are turned away, and a venue that meets a copy of a later generation of its own history tells the standby `Stale`, says `THIS VENUE HAS BEEN REPLACED` and stops (S-52). `identity_first_smoke.py` holds a start to committing its generation before any port answers. |
 | V4 | maxwell, pauli, faraday | The consumers move to version 5 and follow the rules above | |
 
 Every consumer breaks at V1 and is whole again at V4. Until then they pin

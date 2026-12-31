@@ -1,6 +1,6 @@
 # Testing
 
-581 tests. This page says how to run them, what each group proves, and what
+587 tests. This page says how to run them, what each group proves, and what
 is expected of new code.
 
 ## Running
@@ -39,13 +39,13 @@ Each test has a label. `-L` selects by it.
 |-------|------:|------------|----------|
 | `unit` | 306 | One module at a time, deterministic, fast | `planck_unit_tests`, `planck_apps_tests`, `planck_bench_tests` |
 | `property` | 33 | Random runs against an independent model | `planck_property_tests` |
-| `integration` | 205 | More than one thread, or real sockets on loopback | `planck_integration_tests` |
+| `integration` | 210 | More than one thread, or real sockets on loopback | `planck_integration_tests` |
 | `capi` | 21 | The C library, from C++, C and Python | `planck_capi_tests`, `planck_capi_smoke`, two scripts |
-| `e2e` | 12 | The programs as separate processes | `apps_smoke.sh`, `venue_identity_smoke.sh`, `wire_identity_smoke.py`, `feed_following_smoke.py`, `client_following_smoke.py`, `standby_identity_smoke.py`, `instrument_smoke.sh`, `replication_smoke.sh`, `standby_wait_smoke.sh`, `bench_smoke.sh`, `checkpoint_smoke.sh`, `state_audit_smoke.sh` |
+| `e2e` | 13 | The programs as separate processes | `apps_smoke.sh`, `venue_identity_smoke.sh`, `wire_identity_smoke.py`, `feed_following_smoke.py`, `client_following_smoke.py`, `standby_identity_smoke.py`, `identity_first_smoke.py`, `instrument_smoke.sh`, `replication_smoke.sh`, `standby_wait_smoke.sh`, `bench_smoke.sh`, `checkpoint_smoke.sh`, `state_audit_smoke.sh` |
 | `tools` | 3 | The scripts and the house rules | `scripts_smoke.sh`, `check_style.py`, `test_tools.py` |
 | `rust` | 1 | The Rust codec in `rust/planck-wire`, run through `cargo test` | `cargo`. Left out where there is none. |
 
-Sanitizer builds run 580, because the Python test of the C library is
+Sanitizer builds run 586, because the Python test of the C library is
 skipped there. So does a machine without Python's `cffi`. A machine
 without `cargo` runs one fewer again.
 
@@ -176,6 +176,26 @@ with no identity only when told to allow one, keeps no identity for it,
 and a copy made that way is not given the identity of a venue that has
 one.
 
+The same test holds the venue to its side (S-52). The first venue, told
+`Stale` by a standby that followed its replacement, must print `THIS
+VENUE HAS BEEN REPLACED` with both generations and exit with status 1 by
+itself. Started once more, as a twin, it must warn of the standby that
+follows the other one, go on taking orders and stop only when told to.
+`ReplicationIdentity.*` has the venue's judgement a case at a time: a
+copy of nothing, of an earlier start and of its own is answered, and a
+copy of a later generation, of a twin, of another history, and one that
+names half a start each get what they should.
+
+`identity_first_smoke.py` holds a start to its order. It chooses the
+three TCP ports beforehand and tries them without pause while `planckd`
+starts. The first time each of order entry, feed recovery and
+replication answers, `venue.identity` must already hold the generation
+and epoch that this start then prints. That is checked for `create` and
+for `resume`. Then a directory is put where the store writes, so the
+generation cannot be committed: `planckd` must exit with status 1, no
+port may ever answer, the identity must be as it was, and the next start
+must be the next generation and not the one after.
+
 `apps_smoke.sh` starts `planckd`, trades through it with `planck-client`,
 watches the feed with `planck-mdtap`, kills the venue with `kill -9`,
 restarts it from the journal and checks that the feed carried over and that
@@ -215,7 +235,7 @@ at a time in a private copy of the repository, rebuilds, and confirms that
 a test fails.
 
 ```bash
-tools/seeded_bugs.py                # all 450, about three hours on two CPUs
+tools/seeded_bugs.py                # all 463, about three hours on two CPUs
 tools/seeded_bugs.py --only capi    # the ones whose label matches
 tools/seeded_bugs.py --list
 ```
@@ -237,7 +257,7 @@ the bug back. `tools_selftest` checks on every test run that each entry's
 pattern still occurs exactly once in the source, so the catalogue cannot
 silently rot.
 
-The catalogue is lopsided: 39 of its 450 entries are in `capi/` and `bench/`,
+The catalogue is lopsided: 39 of its 463 entries are in `capi/` and `bench/`,
 12 are from the session work in `gateway/`, 24 are for cancel on disconnect
 15 for heartbeats and silence and 37 for report recovery and repeated
 orders (W-51). Backfilling the older modules is open work.

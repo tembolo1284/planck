@@ -11,11 +11,14 @@ Then the venue is killed and a venue is started on the standby's copy with
 second standby follows it, through one more restart.
 
 The first venue is then started again on its own directory, which nobody
-told that it was replaced. The second standby must refuse it: first as an
-earlier generation than it has followed, and after one more start, when
-the numbers are equal, as a twin. It must refuse a venue of another
-history and a venue with no identity, and change nothing it holds in any
-of these.
+told that it was replaced. The second standby must refuse it as an
+earlier generation than it has followed, and the venue, told so by the
+standby, must say that it was replaced and stop by itself. Started once
+more its generation equals the one the copy follows: a twin. The standby
+must refuse that too, and the venue must warn whoever runs it and stay
+up, because nothing says which twin is the rightful one. The standby must
+refuse a venue of another history and a venue with no identity, and
+change nothing it holds in any of these.
 
 Last, a venue with no identity. A standby follows it only when told to
 allow one, keeps no identity for it, and a copy made that way is not given
@@ -133,6 +136,11 @@ class Venue:
     def stop(self):
         self.process.stop()
 
+    def stopped_itself(self):
+        """The venue's exit status and what it printed, once it has gone."""
+        status = self.process.child.wait(timeout=30)
+        return status, self.process.log.read_text()
+
     def kill(self):
         self.process.kill()
 
@@ -232,13 +240,28 @@ def run(bin_dir, work, running):
     expect(back[0] == one[0] and back[1] == "3", f"the first venue came back as {back}")
     text = expect_refusal(bin_dir, first, second_dir, "Stale", "an earlier generation")
     expect("a venue that was replaced" in text, "the standby did not say what Stale means", text)
+    # The standby told it so, and that is the venue's own link: it stops.
+    status, text = first.stopped_itself()
+    expect(status == 1, f"a venue that was replaced exited with {status}", text)
+    expect(re.search(r"^planckd: THIS VENUE HAS BEEN REPLACED\. A standby has followed "
+                     rf"generation {four[1]} of this history and this venue is generation 3\.",
+                     text, re.M),
+           "a venue that was replaced did not say so", text)
+    expect(re.search(r"^stopping$", text, re.M), "a venue that was replaced did not stop", text)
+
     # Once more, and its generation is the one the copy follows: a twin.
-    first.stop()
     twin = first.managed("resume")
     expect(twin[1] == four[1] and twin[2] != four[2], f"no twin: {twin} and {four}")
     text = expect_refusal(bin_dir, first, second_dir, "Twin", "a twin")
     expect("under another epoch" in text, "the standby did not say what Twin means", text)
+    # Nothing says which twin is the rightful one. It warns, and stays up.
+    first.process.wait_for(rf"^planckd: WARNING: a standby follows generation {four[1]} of this "
+                           r"history under another epoch\.",
+                           "a venue did not warn of a standby that follows its twin")
+    first.trade()
     first.stop()
+    expect("HAS BEEN REPLACED" not in first.process.log.read_text(),
+           "a venue stopped for a twin as if it had been replaced")
 
     # ---- another history, and no history ----
     other_dir = work / "other"

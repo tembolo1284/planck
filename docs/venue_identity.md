@@ -250,7 +250,9 @@ journal replay, stable history ID, increasing generation,
 changing epochs and recovery of prior execution reports.
 
 `standby_identity_smoke` runs `planck-standby` beside a real `planckd`
-that has an identity: see [testing.md](testing.md).
+that has an identity, and `identity_first_smoke` checks that a start
+commits its generation before any port answers: see
+[testing.md](testing.md).
 
 `venue_identity` runs eleven scenarios without GoogleTest. Three of them
 are the standby's: what it keeps and what it refuses, files that no

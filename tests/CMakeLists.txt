@@ -204,6 +204,13 @@ if(TARGET planckd)
                          ${CMAKE_CURRENT_SOURCE_DIR}/e2e/standby_identity_smoke.py
                          $<TARGET_FILE_DIR:planckd>)
         set_tests_properties(standby_identity_smoke PROPERTIES LABELS e2e TIMEOUT 180)
+
+        # A start commits its generation before any of its ports answers.
+        add_test(NAME identity_first_smoke
+                 COMMAND ${Python3_EXECUTABLE} -IB
+                         ${CMAKE_CURRENT_SOURCE_DIR}/e2e/identity_first_smoke.py
+                         $<TARGET_FILE_DIR:planckd>)
+        set_tests_properties(identity_first_smoke PROPERTIES LABELS e2e TIMEOUT 180)
     endif()
 
     add_test(

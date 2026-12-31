@@ -64,6 +64,11 @@ struct SenderStats {
     std::uint64_t refused = 0;
     // Standbys told why they cannot follow this primary, by reason.
     std::array<std::uint64_t, kVerdictCount> verdicts{};
+    // The highest generation of this venue's own history that a standby
+    // has said its copy followed, when that is above this venue's. Zero
+    // until one does. Not zero means this venue has been replaced, and
+    // whoever runs it must stop it (rule 4 of docs/wire_v5.md).
+    std::uint64_t outranked_by = 0;
     std::uint64_t records = 0;
     std::uint64_t bytes = 0;
     // Standbys dropped: gone quiet, hung up, or said something senseless.
@@ -162,6 +167,8 @@ private:
     void handle(const Frame& frame) noexcept;
     void place(const Position& position) noexcept;
     void leave(Verdict verdict, std::uint16_t shard) noexcept;
+    // What this venue makes of a copy by the start it says it followed.
+    [[nodiscard]] Verdict judge(const wire::VenueId& copy, std::uint64_t epoch) noexcept;
     std::size_t pump() noexcept;
     // Put the next records some shard owes into the send buffer.
     [[nodiscard]] bool fill() noexcept;

@@ -575,6 +575,11 @@ shard --ring--> recorder --> shard-NN.journal
   before any record. Another history, an earlier generation and a twin
   are refused for good. `planckd --identity` with `--replicate` is the
   primary's end of it and `planck-standby` the other (S-51).
+- **The venue judges the standby too** (S-52). A copy of another history
+  or of a twin is turned away. A copy that followed a later generation of
+  the venue's own history is proof that the venue was replaced: `Sender`
+  records the generation, and `planckd` stops as it does for a failed
+  journal.
 - **Promotion is a restart.** Stop `planck-standby`, start `planckd` with
   the primary's options on the standby's directory. It replays, as any
   restart does: the same books, the same feed from message 1, and each

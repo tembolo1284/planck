@@ -916,6 +916,55 @@ protected:
         EXPECT_EQ(receiver->stats().records, 0U);
     }
 
+    // What a venue says first to a standby that names the start its copy
+    // followed: its own Hello, a verdict, or nothing before it hangs up.
+    struct Answer {
+        bool hello = false;
+        bool hung_up = false;
+        Verdict verdict = Verdict::Go;
+    };
+    Answer greet_as(const wire::VenueId& venue, std::uint64_t epoch) {
+        Answer answer;
+        net::Socket socket;
+        EXPECT_EQ(net::tcp_connect(primary_.endpoint, socket), Status::Ok);
+        Hello mine;
+        mine.venue = venue;
+        mine.epoch = epoch;
+        EXPECT_EQ(socket.send({reinterpret_cast<const std::byte*>(&mine), sizeof(mine)}).bytes,
+                  sizeof(mine));
+        std::array<std::byte, 4096> buffer{};
+        std::size_t have = 0;
+        const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (have < sizeof(VerdictMessage) && std::chrono::steady_clock::now() < give_up) {
+            static_cast<void>(primary_.sender->poll());
+            const net::IoResult result = socket.receive(std::span{buffer}.subspan(have));
+            if (result.status == Status::Ok) {
+                have += result.bytes;
+            } else if (result.status != Status::WouldBlock) {
+                answer.hung_up = true;
+                break;
+            }
+        }
+        const Frame first = next_frame({buffer.data(), have});
+        if (first.state != Frame::State::Bad && have >= sizeof(Head)) {
+            answer.hello = (first.head.type == Type::Hello);
+            VerdictMessage message;
+            if (first.head.type == Type::Verdict && unpack(first, message)) {
+                answer.verdict = message.verdict;
+            }
+        }
+        // Gone, and the venue has had time to see it go, before the next
+        // one comes: it takes one standby at a time.
+        socket.close();
+        for (int i = 0; i < 500; ++i) {
+            static_cast<void>(primary_.sender->poll());
+        }
+        return answer;
+    }
+    std::uint64_t turned_away(Verdict why) const {
+        return primary_.sender->stats().verdicts[std::to_underlying(why)];
+    }
+
     journal::IdentityStore store_;
     Bytes before_;
 };
@@ -997,12 +1046,17 @@ TEST_F(ReplicationIdentity, AnEarlierGenerationThanTheOneFollowedIsRefused) {
     follow_and_stop();
     restart(generation(4), 0xE4E4);
     expect_refused(Verdict::Stale);
+    // Each end came to it by itself, and the venue knows it was replaced.
+    EXPECT_EQ(turned_away(Verdict::Stale), 1U);
+    EXPECT_EQ(primary_.sender->stats().outranked_by, 5U);
 }
 
 TEST_F(ReplicationIdentity, TheGenerationFollowedUnderAnotherEpochIsRefused) {
     follow_and_stop();
     restart(kVenue, kEpoch + 1);
     expect_refused(Verdict::Twin);
+    EXPECT_EQ(turned_away(Verdict::Twin), 1U);
+    EXPECT_EQ(primary_.sender->stats().outranked_by, 0U) << "a twin is not a later generation";
 }
 
 TEST_F(ReplicationIdentity, AnotherHistoryIsRefused) {
@@ -1011,6 +1065,77 @@ TEST_F(ReplicationIdentity, AnotherHistoryIsRefused) {
     other.history_low += 1;
     restart(other, kEpoch);
     expect_refused(Verdict::WrongHistory);
+    EXPECT_EQ(turned_away(Verdict::WrongHistory), 1U);
+    EXPECT_EQ(primary_.sender->stats().outranked_by, 0U);
+}
+
+// ---- and what the venue makes of the standby ----
+
+TEST_F(ReplicationIdentity, AVenueAnswersACopyOfNothingOfAnEarlierStartAndOfItsOwn) {
+    EXPECT_TRUE(greet_as(wire::VenueId{}, 0).hello);
+    EXPECT_TRUE(greet_as(generation(4), 0xE4E4).hello);
+    EXPECT_TRUE(greet_as(kVenue, kEpoch).hello);
+    const SenderStats& stats = primary_.sender->stats();
+    for (std::size_t i = 0; i < stats.verdicts.size(); ++i) {
+        EXPECT_EQ(stats.verdicts[i], 0U) << "verdict " << i;
+    }
+    EXPECT_EQ(stats.outranked_by, 0U);
+    EXPECT_EQ(stats.protocol_errors, 0U);
+}
+
+TEST_F(ReplicationIdentity, AVenueThatMeetsACopyOfALaterGenerationHasBeenReplaced) {
+    // The very next generation is enough.
+    const Answer answer = greet_as(generation(6), 0xE6E6);
+    EXPECT_FALSE(answer.hello);
+    EXPECT_EQ(answer.verdict, Verdict::Stale);
+    EXPECT_EQ(primary_.sender->stats().outranked_by, 6U);
+    EXPECT_EQ(turned_away(Verdict::Stale), 1U);
+
+    // It keeps the highest it has been told of.
+    EXPECT_EQ(greet_as(generation(9), 0xE9E9).verdict, Verdict::Stale);
+    EXPECT_EQ(primary_.sender->stats().outranked_by, 9U);
+    EXPECT_EQ(greet_as(generation(8), 0xE8E8).verdict, Verdict::Stale);
+    EXPECT_EQ(primary_.sender->stats().outranked_by, 9U);
+    EXPECT_EQ(turned_away(Verdict::Stale), 3U);
+}
+
+TEST_F(ReplicationIdentity, AVenueTurnsAwayACopyOfItsGenerationUnderAnotherEpoch) {
+    const Answer answer = greet_as(kVenue, kEpoch + 1);
+    EXPECT_FALSE(answer.hello);
+    EXPECT_EQ(answer.verdict, Verdict::Twin);
+    EXPECT_EQ(turned_away(Verdict::Twin), 1U);
+    EXPECT_EQ(primary_.sender->stats().outranked_by, 0U);
+}
+
+TEST_F(ReplicationIdentity, AVenueTurnsAwayACopyOfAnotherHistory) {
+    wire::VenueId other = generation(9);
+    other.history_high += 1;
+    const Answer answer = greet_as(other, kEpoch);
+    EXPECT_FALSE(answer.hello);
+    EXPECT_EQ(answer.verdict, Verdict::WrongHistory);
+    EXPECT_EQ(turned_away(Verdict::WrongHistory), 1U);
+    EXPECT_EQ(primary_.sender->stats().outranked_by, 0U)
+        << "a later generation of another history replaces nothing here";
+
+    // A venue with no identity is no history, so it is not that copy's.
+    restart(wire::VenueId{}, 77);
+    EXPECT_EQ(greet_as(kVenue, kEpoch).verdict, Verdict::WrongHistory);
+    EXPECT_TRUE(greet_as(wire::VenueId{}, 0).hello);
+}
+
+TEST_F(ReplicationIdentity, ACopyThatNamesHalfAStartIsNotAnswered) {
+    Answer answer = greet_as(kVenue, 0);  // no epoch
+    EXPECT_TRUE(answer.hung_up);
+    EXPECT_FALSE(answer.hello);
+    EXPECT_EQ(answer.verdict, Verdict::Go);
+    EXPECT_EQ(primary_.sender->stats().protocol_errors, 1U);
+
+    wire::VenueId unowned;
+    unowned.generation = 9;  // a generation of no history
+    answer = greet_as(unowned, kEpoch);
+    EXPECT_TRUE(answer.hung_up);
+    EXPECT_EQ(primary_.sender->stats().protocol_errors, 2U);
+    EXPECT_EQ(primary_.sender->stats().outranked_by, 0U);
 }
 
 TEST_F(ReplicationIdentity, ACopyWithAnIdentityDoesNotFollowAVenueWithNone) {

@@ -163,8 +163,9 @@ read first, is [weaknesses.md](docs/weaknesses.md):
   W-70). What that costs on a real disk is not measured yet.
 - **A standby is not yet a failover.** Taking over is by hand and by
   replay (W-125). An old primary that comes back is refused by clients,
-  subscribers and standbys that have seen the venue that replaced it, but
-  it does not stop itself yet (W-126). Steps R3 and R4. Answers wait for the standby only if asked
+  subscribers and standbys that have seen the venue that replaced it, and
+  stops itself when such a standby reaches it. Until something does, it
+  trades (W-126). Steps R3 and R4. Answers wait for the standby only if asked
   to, and what that costs between two machines is not measured (W-135).
 - **The retransmit port answers addresses nobody has proved.** It is
   rationed, so it is a small reflector and not an unlimited one (W-116).

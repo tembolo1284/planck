@@ -361,6 +361,9 @@ struct ReplicationRuntime {
     net::Endpoint endpoint{};
     Counter following, connections, refused, records, bytes, timeouts, protocol_errors, turned_away;
     Counter went_alone, rejoined;
+    // What standbys have said of this venue: the generation of one that
+    // replaced it, and how many follow its generation under another epoch.
+    Counter outranked_by, twins;
 
     void publish_stats() noexcept {
         const planck::replication::SenderStats& s = sender.stats();
@@ -378,6 +381,8 @@ struct ReplicationRuntime {
         turned_away.set(told_no);
         went_alone.set(s.went_alone);
         rejoined.set(s.rejoined);
+        outranked_by.set(s.outranked_by);
+        twins.set(s.verdicts[std::to_underlying(planck::replication::Verdict::Twin)]);
     }
 };
 
@@ -1527,6 +1532,7 @@ struct StallWatch {
 struct VenueWatch {
     std::uint64_t stale_told = 0;
     std::uint64_t twin_told = 0;
+    std::uint64_t standby_twin_told = 0;
     // Passes of the main loop until the next warning may be printed.
     std::uint32_t quiet = 0;
 };
@@ -1566,6 +1572,20 @@ void warn_of_other_venues(const Venue& venue, const Options& options, VenueWatch
                      static_cast<unsigned long long>(options.venue.generation),
                      static_cast<unsigned long long>(twin));
         watch.twin_told = twin;
+        watch.quiet = kQuietPasses;
+    }
+    // A standby is turned away for the same thing. It is not a client's
+    // word, but it settles no more: which of two twins is the rightful
+    // one is not on the link either.
+    const std::uint64_t standby_twin = venue.replication.twins.get();
+    if (standby_twin > watch.standby_twin_told) {
+        std::fprintf(stderr,
+                     "planckd: WARNING: a standby follows generation %llu of this history under "
+                     "another epoch. Another venue is or was running from a copy of this one's "
+                     "files. Standbys turned away for it: %llu\n",
+                     static_cast<unsigned long long>(options.venue.generation),
+                     static_cast<unsigned long long>(standby_twin));
+        watch.standby_twin_told = standby_twin;
         watch.quiet = kQuietPasses;
     }
 }
@@ -1766,6 +1786,21 @@ int run(Options options) noexcept {
             std::fprintf(stderr, "planckd: THE JOURNAL HAS FAILED. Matching continues, but nothing "
                                  "from here on is being recorded and a restart will lose it.\n");
             journal_failure_reported = true;
+        }
+        if (const std::uint64_t later = venue->replication.outranked_by.get(); later != 0) {
+            // Rule 4 of docs/wire_v5.md. A copy is made from a venue, so a
+            // standby that followed a later generation of this history is
+            // proof that this venue was replaced. It has been told, and
+            // this venue stops as one whose journal failed does (S-37).
+            std::fprintf(stderr,
+                         "planckd: THIS VENUE HAS BEEN REPLACED. A standby has followed "
+                         "generation %llu of this history and this venue is generation %llu. "
+                         "The venue is stopping. Do not start it again as a venue: what it "
+                         "holds beyond the venue that replaced it is not part of the history.\n",
+                         static_cast<unsigned long long>(later),
+                         static_cast<unsigned long long>(options.venue.generation));
+            stopped_by_failure = true;
+            break;
         }
         ++ticks;
         if (ticks_per_report != 0 && ticks >= ticks_per_report) {
